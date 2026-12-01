@@ -84,7 +84,7 @@ final class IPCClient {
         let proc = Process()
         proc.executableURL = daemonURL
         var env = ProcessInfo.processInfo.environment
-        env["GOMEMLIMIT"] = "96MiB"
+        env["GOMEMLIMIT"] = "128MiB"
         proc.environment = env
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice

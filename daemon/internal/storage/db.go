@@ -48,6 +48,14 @@ type Message struct {
 	HasMediaProto bool   `json:"has_media_proto,omitempty"`
 }
 
+type TGPeer struct {
+	ChatID     string
+	PeerType   string // "user", "chat", "channel"
+	PeerID     int64
+	AccessHash int64
+	PhotoID    int64
+}
+
 type Store struct {
 	db *sql.DB
 	mu sync.Mutex
@@ -94,6 +102,14 @@ func Open(path string) (*Store, error) {
 
 	CREATE INDEX IF NOT EXISTS idx_chats_sort ON chats(is_archived, last_timestamp DESC);
 
+	CREATE TABLE IF NOT EXISTS tg_peers (
+		chat_id TEXT PRIMARY KEY,
+		peer_type TEXT NOT NULL,
+		peer_id INTEGER NOT NULL,
+		access_hash INTEGER NOT NULL DEFAULT 0,
+		photo_id INTEGER NOT NULL DEFAULT 0
+	);
+
 	CREATE TABLE IF NOT EXISTS messages (
 		id TEXT NOT NULL,
 		chat_id TEXT NOT NULL,
@@ -125,7 +141,6 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-// migrateExistingTables safely adds v0.2 columns if upgrading from an existing v0.1 messages.db.
 func (s *Store) migrateExistingTables() {
 	alterStmts := []string{
 		`ALTER TABLE chats ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0`,
@@ -151,6 +166,39 @@ func (s *Store) Close() error {
 	return nil
 }
 
+func (s *Store) UpsertTGPeer(p TGPeer) error {
+	if p.ChatID == "" || p.PeerType == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`
+		INSERT INTO tg_peers (chat_id, peer_type, peer_id, access_hash, photo_id)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(chat_id) DO UPDATE SET
+			peer_type = excluded.peer_type,
+			peer_id = excluded.peer_id,
+			access_hash = CASE WHEN excluded.access_hash != 0 THEN excluded.access_hash ELSE tg_peers.access_hash END,
+			photo_id = CASE WHEN excluded.photo_id != 0 THEN excluded.photo_id ELSE tg_peers.photo_id END
+	`, p.ChatID, p.PeerType, p.PeerID, p.AccessHash, p.PhotoID)
+	return err
+}
+
+func (s *Store) GetTGPeer(chatID string) (*TGPeer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var p TGPeer
+	err := s.db.QueryRow(`
+		SELECT chat_id, peer_type, peer_id, access_hash, photo_id
+		FROM tg_peers
+		WHERE chat_id = ?
+	`, chatID).Scan(&p.ChatID, &p.PeerType, &p.PeerID, &p.AccessHash, &p.PhotoID)
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
 func (s *Store) UpsertContact(jid, network, phone, fullName, pushName string) error {
 	if strings.TrimSpace(jid) == "" {
 		return nil
@@ -172,7 +220,7 @@ func (s *Store) ListContacts(limit int) ([]Contact, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if limit <= 0 {
-		limit = 500
+		limit = 1000
 	}
 	rows, err := s.db.Query(`
 		SELECT jid, network, phone, full_name, push_name, avatar_path
@@ -220,12 +268,13 @@ func (s *Store) UpsertChat(c Chat) error {
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title = CASE
-				WHEN excluded.title != '' AND excluded.title != chats.id AND (chats.title = '' OR chats.title = chats.id OR chats.title LIKE '+%' OR chats.title LIKE '%@%')
+				WHEN excluded.title != '' AND excluded.title != chats.id AND (chats.title = '' OR chats.title = chats.id OR chats.title LIKE '+%' OR chats.title LIKE '%@%' OR chats.title LIKE 'tg:%')
 				THEN excluded.title
 				ELSE chats.title
 			END,
 			is_group = CASE WHEN excluded.is_group = 1 THEN 1 ELSE chats.is_group END,
 			is_archived = CASE WHEN excluded.is_archived = 1 THEN 1 ELSE chats.is_archived END,
+			last_message = CASE WHEN excluded.last_message != '' AND excluded.last_timestamp >= chats.last_timestamp THEN excluded.last_message ELSE chats.last_message END,
 			last_timestamp = CASE WHEN excluded.last_timestamp > chats.last_timestamp THEN excluded.last_timestamp ELSE chats.last_timestamp END,
 			unread_count = CASE WHEN excluded.unread_count > chats.unread_count THEN excluded.unread_count ELSE chats.unread_count END
 	`, c.ID, c.Network, c.Title, isGroup, isArchived, c.AvatarPath, c.LastMessage, c.LastTimestamp, c.UnreadCount)
@@ -282,7 +331,7 @@ func (s *Store) UpdateSenderNames(senderID, name string) error {
 func (s *Store) AllChatIDs() ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.Query(`SELECT id FROM chats`)
+	rows, err := s.db.Query(`SELECT id FROM chats WHERE network = 'whatsapp'`)
 	if err != nil {
 		return nil, err
 	}
@@ -297,8 +346,6 @@ func (s *Store) AllChatIDs() ([]string, error) {
 	return ids, rows.Err()
 }
 
-// InsertMessage stores a message idempotently (including optional media protobuf bytes)
-// and updates parent chat preview metadata.
 func (s *Store) InsertMessage(m Message, mediaProto []byte, incrementUnread bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -344,7 +391,6 @@ func (s *Store) InsertMessage(m Message, mediaProto []byte, incrementUnread bool
 	inserted := affected > 0
 
 	if !inserted && len(mediaProto) > 0 {
-		// Backfill media metadata on existing messages upgraded from v0.1
 		_, _ = tx.Exec(`
 			UPDATE messages
 			SET media_type = CASE WHEN media_type = '' THEN ? ELSE media_type END,
@@ -451,7 +497,7 @@ func (s *Store) ListChats(limit int) ([]Chat, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if limit <= 0 {
-		limit = 300
+		limit = 400
 	}
 	rows, err := s.db.Query(`
 		SELECT id, network, title, is_group, is_archived, avatar_path, last_message, last_timestamp, unread_count

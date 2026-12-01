@@ -11,15 +11,20 @@ import (
 
 type Request struct {
 	Cmd      string `json:"cmd"`
+	Network  string `json:"network,omitempty"`
 	ChatID   string `json:"chat_id,omitempty"`
 	MsgID    string `json:"msg_id,omitempty"`
 	Text     string `json:"text,omitempty"`
 	Limit    int    `json:"limit,omitempty"`
 	Archived bool   `json:"archived,omitempty"`
+	APIID    int    `json:"api_id,omitempty"`
+	APIHash  string `json:"api_hash,omitempty"`
+	Password string `json:"password,omitempty"`
 }
 
 type Event struct {
 	Type       string `json:"type"`
+	Network    string `json:"network,omitempty"`
 	Status     string `json:"status,omitempty"`
 	Code       string `json:"code,omitempty"`
 	Error      string `json:"error,omitempty"`
@@ -29,6 +34,8 @@ type Event struct {
 	MediaPath  string `json:"media_path,omitempty"`
 	MediaType  string `json:"media_type,omitempty"`
 	AvatarPath string `json:"avatar_path,omitempty"`
+	APIID      int    `json:"api_id,omitempty"`
+	APIHash    string `json:"api_hash,omitempty"`
 	Chats      any    `json:"chats,omitempty"`
 	Contacts   any    `json:"contacts,omitempty"`
 	Messages   any    `json:"messages,omitempty"`

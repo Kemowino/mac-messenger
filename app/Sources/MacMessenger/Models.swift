@@ -73,30 +73,52 @@ struct ChatMessage: Codable, Equatable {
 
 struct IPCRequest: Codable {
     let cmd: String
+    let network: String?
     let chatID: String?
     let msgID: String?
     let text: String?
     let limit: Int?
     let archived: Bool?
+    let apiID: Int?
+    let apiHash: String?
+    let password: String?
 
     enum CodingKeys: String, CodingKey {
-        case cmd, text, limit, archived
+        case cmd, network, text, limit, archived, password
         case chatID = "chat_id"
         case msgID = "msg_id"
+        case apiID = "api_id"
+        case apiHash = "api_hash"
     }
 
-    init(cmd: String, chatID: String? = nil, msgID: String? = nil, text: String? = nil, limit: Int? = nil, archived: Bool? = nil) {
+    init(
+        cmd: String,
+        network: String? = nil,
+        chatID: String? = nil,
+        msgID: String? = nil,
+        text: String? = nil,
+        limit: Int? = nil,
+        archived: Bool? = nil,
+        apiID: Int? = nil,
+        apiHash: String? = nil,
+        password: String? = nil
+    ) {
         self.cmd = cmd
+        self.network = network
         self.chatID = chatID
         self.msgID = msgID
         self.text = text
         self.limit = limit
         self.archived = archived
+        self.apiID = apiID
+        self.apiHash = apiHash
+        self.password = password
     }
 }
 
 struct IPCEvent: Codable {
     let type: String
+    let network: String?
     let status: String?
     let code: String?
     let error: String?
@@ -106,18 +128,22 @@ struct IPCEvent: Codable {
     let mediaPath: String?
     let mediaType: String?
     let avatarPath: String?
+    let apiID: Int?
+    let apiHash: String?
     let chats: [Chat]?
     let contacts: [ContactItem]?
     let messages: [ChatMessage]?
     let message: ChatMessage?
 
     enum CodingKeys: String, CodingKey {
-        case type, status, code, error, chats, contacts, messages, message
+        case type, network, status, code, error, chats, contacts, messages, message
         case chatID = "chat_id"
         case chatName = "chat_name"
         case msgID = "msg_id"
         case mediaPath = "media_path"
         case mediaType = "media_type"
         case avatarPath = "avatar_path"
+        case apiID = "api_id"
+        case apiHash = "api_hash"
     }
 }

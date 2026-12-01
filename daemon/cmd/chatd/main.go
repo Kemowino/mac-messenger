@@ -8,10 +8,12 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"syscall"
 
 	"macmessenger/daemon/internal/ipc"
 	"macmessenger/daemon/internal/storage"
+	"macmessenger/daemon/internal/telegram"
 	"macmessenger/daemon/internal/whatsapp"
 )
 
@@ -31,9 +33,13 @@ func socketPath() string {
 	return fmt.Sprintf("/tmp/macmessenger-%d.sock", os.Getuid())
 }
 
+func isTelegramChat(chatID string) bool {
+	return strings.HasPrefix(chatID, "tg:")
+}
+
 func main() {
-	// Keep Go heap strictly bounded (96 MiB gives smooth media download bursts while staying lean).
-	debug.SetMemoryLimit(96 << 20)
+	// Keep Go heap strictly bounded across both WhatsApp and Telegram engines.
+	debug.SetMemoryLimit(128 << 20)
 
 	dir, err := dataDir()
 	if err != nil {
@@ -57,49 +63,56 @@ func main() {
 
 	var server *ipc.Server
 	var wa *whatsapp.Bridge
+	var tgBridge *telegram.Bridge
 
-	cb := whatsapp.Callbacks{
+	broadcastChats := func() {
+		if server == nil {
+			return
+		}
+		if chats, err := db.ListChats(400); err == nil {
+			server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
+		}
+	}
+
+	broadcastContacts := func() {
+		if server == nil {
+			return
+		}
+		if contacts, err := db.ListContacts(1000); err == nil {
+			server.Broadcast(ipc.Event{Type: "contacts", Contacts: contacts})
+		}
+	}
+
+	waCB := whatsapp.Callbacks{
 		OnStatus: func(status string) {
 			if server != nil {
-				server.Broadcast(ipc.Event{Type: "status", Status: status})
+				server.Broadcast(ipc.Event{Type: "status", Network: "whatsapp", Status: status})
 			}
 		},
 		OnQR: func(code string) {
 			if server != nil {
-				server.Broadcast(ipc.Event{Type: "qr", Code: code})
+				server.Broadcast(ipc.Event{Type: "qr", Network: "whatsapp", Code: code})
 			}
 		},
 		OnNewMessage: func(msg storage.Message, chatTitle string) {
 			if server != nil {
 				server.Broadcast(ipc.Event{
 					Type:     "new_message",
+					Network:  "whatsapp",
 					ChatID:   msg.ChatID,
 					ChatName: chatTitle,
 					Message:  msg,
 				})
-				if chats, err := db.ListChats(300); err == nil {
-					server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
-				}
+				broadcastChats()
 			}
 		},
-		OnChatsUpdated: func() {
-			if server != nil {
-				if chats, err := db.ListChats(300); err == nil {
-					server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
-				}
-			}
-		},
-		OnContactsUpdated: func() {
-			if server != nil {
-				if contacts, err := db.ListContacts(800); err == nil {
-					server.Broadcast(ipc.Event{Type: "contacts", Contacts: contacts})
-				}
-			}
-		},
+		OnChatsUpdated:    broadcastChats,
+		OnContactsUpdated: broadcastContacts,
 		OnMediaReady: func(chatID, msgID, mediaPath, mediaType string) {
 			if server != nil {
 				server.Broadcast(ipc.Event{
 					Type:      "media_ready",
+					Network:   "whatsapp",
 					ChatID:    chatID,
 					MsgID:     msgID,
 					MediaPath: mediaPath,
@@ -111,6 +124,7 @@ func main() {
 			if server != nil {
 				server.Broadcast(ipc.Event{
 					Type:       "avatar_ready",
+					Network:    "whatsapp",
 					ChatID:     jid,
 					AvatarPath: avatarPath,
 				})
@@ -121,21 +135,101 @@ func main() {
 		},
 	}
 
-	wa, err = whatsapp.NewBridge(ctx, dir, db, cb)
+	tgCB := telegram.Callbacks{
+		OnStatus: func(status string) {
+			if server != nil {
+				server.Broadcast(ipc.Event{Type: "tg_status", Network: "telegram", Status: status})
+			}
+		},
+		OnQR: func(code string) {
+			if server != nil {
+				server.Broadcast(ipc.Event{Type: "tg_qr", Network: "telegram", Code: code})
+			}
+		},
+		OnError: func(errMsg string) {
+			if server != nil {
+				server.Broadcast(ipc.Event{Type: "tg_error", Network: "telegram", Error: errMsg})
+			}
+		},
+		OnNewMessage: func(msg storage.Message, chatTitle string) {
+			if server != nil {
+				server.Broadcast(ipc.Event{
+					Type:     "new_message",
+					Network:  "telegram",
+					ChatID:   msg.ChatID,
+					ChatName: chatTitle,
+					Message:  msg,
+				})
+				broadcastChats()
+			}
+		},
+		OnMessagesSynced: func(chatID string) {
+			if server != nil {
+				if msgs, err := db.ListMessages(chatID, 150); err == nil {
+					server.Broadcast(ipc.Event{Type: "messages", Network: "telegram", ChatID: chatID, Messages: msgs})
+				}
+				broadcastChats()
+			}
+		},
+		OnChatsUpdated:    broadcastChats,
+		OnContactsUpdated: broadcastContacts,
+		OnMediaReady: func(chatID, msgID, mediaPath, mediaType string) {
+			if server != nil {
+				server.Broadcast(ipc.Event{
+					Type:      "media_ready",
+					Network:   "telegram",
+					ChatID:    chatID,
+					MsgID:     msgID,
+					MediaPath: mediaPath,
+					MediaType: mediaType,
+				})
+			}
+		},
+		OnAvatarReady: func(chatID, avatarPath string) {
+			if server != nil {
+				server.Broadcast(ipc.Event{
+					Type:       "avatar_ready",
+					Network:    "telegram",
+					ChatID:     chatID,
+					AvatarPath: avatarPath,
+				})
+			}
+		},
+		HasActiveUI: func() bool {
+			return server != nil && server.ClientCount() > 0
+		},
+	}
+
+	wa, err = whatsapp.NewBridge(ctx, dir, db, waCB)
 	if err != nil {
 		log.Fatalf("chatd: whatsapp init: %v", err)
 	}
+	tgBridge = telegram.NewBridge(ctx, dir, db, tgCB)
 
 	onConnect := func(c *ipc.ClientConn) {
-		status, qr := wa.Status()
-		_ = c.Send(ipc.Event{Type: "status", Status: status})
-		if qr != "" {
-			_ = c.Send(ipc.Event{Type: "qr", Code: qr})
+		waStatus, waQR := wa.Status()
+		_ = c.Send(ipc.Event{Type: "status", Network: "whatsapp", Status: waStatus})
+		if waQR != "" {
+			_ = c.Send(ipc.Event{Type: "qr", Network: "whatsapp", Code: waQR})
 		}
-		if chats, err := db.ListChats(300); err == nil {
+
+		tgCfg := tgBridge.Config()
+		tgStatus, tgQR := tgBridge.Status()
+		_ = c.Send(ipc.Event{
+			Type:    "tg_status",
+			Network: "telegram",
+			Status:  tgStatus,
+			APIID:   tgCfg.APIID,
+			APIHash: tgCfg.APIHash,
+		})
+		if tgQR != "" {
+			_ = c.Send(ipc.Event{Type: "tg_qr", Network: "telegram", Code: tgQR})
+		}
+
+		if chats, err := db.ListChats(400); err == nil {
 			_ = c.Send(ipc.Event{Type: "chats", Chats: chats})
 		}
-		if contacts, err := db.ListContacts(800); err == nil {
+		if contacts, err := db.ListContacts(1000); err == nil {
 			_ = c.Send(ipc.Event{Type: "contacts", Contacts: contacts})
 		}
 	}
@@ -165,65 +259,106 @@ func main() {
 				return
 			}
 			_ = c.Send(ipc.Event{Type: "messages", ChatID: req.ChatID, Messages: msgs})
-			// Lazily download any undownloaded photos, stickers, voice notes, videos in this chat
-			go wa.DownloadPendingMediaForChat(req.ChatID)
-			go wa.EnsureAvatar(req.ChatID)
+			if isTelegramChat(req.ChatID) {
+				go tgBridge.FetchHistory(req.ChatID, 60)
+				go tgBridge.DownloadPendingMediaForChat(req.ChatID)
+				go tgBridge.EnsureAvatar(req.ChatID)
+			} else {
+				go wa.DownloadPendingMediaForChat(req.ChatID)
+				go wa.EnsureAvatar(req.ChatID)
+			}
 
 		case "download_media":
 			if req.MsgID != "" {
-				go wa.DownloadMediaByID(req.MsgID)
+				if isTelegramChat(req.ChatID) || isTelegramChat(req.MsgID) {
+					go tgBridge.DownloadMediaByID(req.MsgID)
+				} else {
+					go wa.DownloadMediaByID(req.MsgID)
+				}
 			}
 
 		case "open_contact":
 			if req.ChatID != "" {
+				netName := "whatsapp"
+				if isTelegramChat(req.ChatID) {
+					netName = "telegram"
+				}
 				_ = db.UpsertChat(storage.Chat{
 					ID:      req.ChatID,
-					Network: "whatsapp",
+					Network: netName,
 					Title:   req.Text,
 				})
-				go wa.EnsureAvatar(req.ChatID)
-				if chats, err := db.ListChats(300); err == nil {
-					server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
+				if netName == "telegram" {
+					go tgBridge.EnsureAvatar(req.ChatID)
+				} else {
+					go wa.EnsureAvatar(req.ChatID)
 				}
+				broadcastChats()
 			}
 
 		case "set_archived":
 			if req.ChatID != "" {
-				_ = db.SetChatArchived(req.ChatID, req.Archived)
-				if chats, err := db.ListChats(300); err == nil {
-					server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
+				if isTelegramChat(req.ChatID) {
+					go func() {
+						tgBridge.SetArchived(req.ChatID, req.Archived)
+						broadcastChats()
+					}()
+				} else {
+					_ = db.SetChatArchived(req.ChatID, req.Archived)
+					broadcastChats()
 				}
 			}
 
 		case "sync_all":
 			go wa.SyncAll(true)
+			go tgBridge.SyncAll()
 
 		case "mark_read":
 			_ = db.MarkChatRead(req.ChatID)
-			if chats, err := db.ListChats(300); err == nil {
-				server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
-			}
+			broadcastChats()
 
 		case "send_message":
-			msg, err := wa.SendText(req.ChatID, req.Text)
+			var (
+				msg storage.Message
+				err error
+			)
+			if isTelegramChat(req.ChatID) {
+				msg, err = tgBridge.SendText(req.ChatID, req.Text)
+			} else {
+				msg, err = wa.SendText(req.ChatID, req.Text)
+			}
 			if err != nil {
 				_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
 				return
 			}
 			server.Broadcast(ipc.Event{
 				Type:    "new_message",
+				Network: msg.Network,
 				ChatID:  msg.ChatID,
 				Message: msg,
 			})
-			if chats, err := db.ListChats(300); err == nil {
-				server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
+			broadcastChats()
+
+		case "tg_configure":
+			if err := tgBridge.Configure(req.APIID, req.APIHash); err != nil {
+				_ = c.Send(ipc.Event{Type: "tg_error", Network: "telegram", Error: err.Error()})
+			}
+
+		case "tg_password":
+			tgBridge.SubmitPassword(req.Password)
+
+		case "tg_logout":
+			if err := tgBridge.Logout(); err != nil {
+				_ = c.Send(ipc.Event{Type: "tg_error", Network: "telegram", Error: err.Error()})
 			}
 
 		case "prepare_sleep":
 			wa.PrepareSleep()
+			tgBridge.PrepareSleep()
 
 		case "wake_reconnect":
 			wa.WakeReconnect()
+			tgBridge.WakeReconnect()
 
 		case "logout":
 			if err := wa.Logout(); err != nil {
@@ -241,6 +376,7 @@ func main() {
 
 	go server.Serve()
 	wa.Start()
+	tgBridge.Start()
 	log.Printf("chatd: ready on %s", sock)
 
 	sigCh := make(chan os.Signal, 2)
@@ -249,6 +385,7 @@ func main() {
 	for sig := range sigCh {
 		if sig == syscall.SIGUSR1 {
 			wa.WakeReconnect()
+			tgBridge.WakeReconnect()
 			continue
 		}
 		break
@@ -256,5 +393,6 @@ func main() {
 
 	log.Printf("chatd: shutting down cleanly")
 	wa.Disconnect()
+	tgBridge.Disconnect()
 	cancel()
 }

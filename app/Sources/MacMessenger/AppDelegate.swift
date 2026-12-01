@@ -37,8 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         if !flag {
             mainWindowController?.showWindow(nil)
             NSApp.activate(ignoringOtherApps: true)
-            ipc.send(IPCRequest(cmd: "list_chats", limit: 300))
-            ipc.send(IPCRequest(cmd: "list_contacts", limit: 800))
+            ipc.send(IPCRequest(cmd: "list_chats", limit: 400))
+            ipc.send(IPCRequest(cmd: "list_contacts", limit: 1000))
         }
         return true
     }
@@ -57,13 +57,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu(title: "MacMessenger")
-        appMenu.addItem(withTitle: "Sync Contacts, Names & Archives Now", action: #selector(syncAllNow), keyEquivalent: "s")
+        appMenu.addItem(withTitle: "Connect Telegram...", action: #selector(connectTelegram), keyEquivalent: "t")
+        appMenu.addItem(withTitle: "Sync All (WhatsApp + Telegram)", action: #selector(syncAllNow), keyEquivalent: "s")
         appMenu.addItem(withTitle: "Force Reconnect", action: #selector(forceReconnect), keyEquivalent: "r")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Enable 24/7 Background Daemon (LaunchAgent)", action: #selector(installLaunchAgent), keyEquivalent: "")
         appMenu.addItem(withTitle: "Remove Background Daemon", action: #selector(removeLaunchAgent), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Log Out WhatsApp", action: #selector(logoutWhatsApp), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Log Out Telegram", action: #selector(logoutTelegram), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Hide MacMessenger", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(withTitle: "Quit MacMessenger", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -90,6 +92,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         NSApp.mainMenu = mainMenu
     }
 
+    @objc private func connectTelegram() {
+        mainWindowController?.openTelegramSetupSheet()
+    }
+
     @objc private func syncAllNow() {
         ipc.send(IPCRequest(cmd: "sync_all"))
     }
@@ -97,7 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
     @objc private func installLaunchAgent() {
         do {
             try LaunchAgentManager.install()
-            showAlert(title: "Background Daemon Enabled", message: "chatd is now registered as a low-power LaunchAgent. You will receive instant WhatsApp notifications even when MacMessenger is quit.")
+            showAlert(title: "Background Daemon Enabled", message: "chatd is now registered as a low-power LaunchAgent. You will receive instant WhatsApp and Telegram notifications even when MacMessenger is quit.")
         } catch {
             showAlert(title: "Could Not Enable Daemon", message: error.localizedDescription)
         }
@@ -119,11 +125,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
     @objc private func logoutWhatsApp() {
         let alert = NSAlert()
         alert.messageText = "Log out of WhatsApp?"
-        alert.informativeText = "This will unlink this Mac from WhatsApp and show a new QR code. Re-linking also triggers a fresh full history sync with all media metadata."
+        alert.informativeText = "This will unlink this Mac from WhatsApp and show a new QR code."
         alert.addButton(withTitle: "Log Out")
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn {
             ipc.send(IPCRequest(cmd: "logout"))
+        }
+    }
+
+    @objc private func logoutTelegram() {
+        let alert = NSAlert()
+        alert.messageText = "Log out of Telegram?"
+        alert.informativeText = "This will log out your Telegram session on this Mac and prompt for QR login again."
+        alert.addButton(withTitle: "Log Out")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            ipc.send(IPCRequest(cmd: "tg_logout"))
         }
     }
 
@@ -138,8 +155,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
 
     func ipcDidChangeConnection(connected: Bool) {
         if connected {
-            ipc.send(IPCRequest(cmd: "list_chats", limit: 300))
-            ipc.send(IPCRequest(cmd: "list_contacts", limit: 800))
+            ipc.send(IPCRequest(cmd: "list_chats", limit: 400))
+            ipc.send(IPCRequest(cmd: "list_contacts", limit: 1000))
         } else {
             mainWindowController?.updateStatus("reconnecting daemon")
         }
@@ -155,6 +172,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
             if let code = event.code {
                 mainWindowController?.updateStatus("qr_required")
                 mainWindowController?.showQRCode(code)
+            }
+        case "tg_status":
+            if let st = event.status {
+                mainWindowController?.updateTelegramStatus(st, apiID: event.apiID, apiHash: event.apiHash)
+            }
+        case "tg_qr":
+            if let code = event.code {
+                mainWindowController?.updateTelegramStatus("qr_required")
+                mainWindowController?.showTelegramQRCode(code)
+            }
+        case "tg_error":
+            if let err = event.error {
+                mainWindowController?.showTelegramError(err)
             }
         case "chats":
             if let chats = event.chats {
@@ -199,12 +229,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
 
         let content = UNMutableNotificationContent()
         content.title = chatName ?? msg.senderName
-        content.subtitle = "WhatsApp"
+        content.subtitle = msg.network == "telegram" ? "Telegram" : "WhatsApp"
         content.body = msg.body
         content.sound = .default
         content.userInfo = ["chat_id": msg.chatID]
 
-        let req = UNNotificationRequest(identifier: "wa-\(msg.id)", content: content, trigger: nil)
+        let req = UNNotificationRequest(identifier: "\(msg.network)-\(msg.id)", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 

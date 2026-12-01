@@ -1,6 +1,5 @@
 import AppKit
 
-/// Actionable button that stores a closure for clean media click handling inside NSTableView cells.
 final class ActionButton: NSButton {
     var onClick: (() -> Void)?
 
@@ -31,13 +30,23 @@ enum SidebarTab: Int {
     case contacts = 2
 }
 
+enum NetworkFilter: Int {
+    case all = 0
+    case whatsapp = 1
+    case telegram = 2
+}
+
 final class MainWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     private let ipc: IPCClient
 
     private let splitView = NSSplitView()
-    private let statusDot = NSView()
+    private let waDot = NSView()
+    private let tgDot = NSView()
     private let statusLabel = NSTextField(labelWithString: "Starting daemon...")
+    private let connectTGButton = NSButton(title: "+ TG", target: nil, action: nil)
     private let syncButton = NSButton(title: "Sync", target: nil, action: nil)
+
+    private let networkControl = NSSegmentedControl(labels: ["All", "WhatsApp", "Telegram"], trackingMode: .selectOne, target: nil, action: nil)
     private let tabControl = NSSegmentedControl(labels: ["Chats", "Archived", "Contacts"], trackingMode: .selectOne, target: nil, action: nil)
     private let searchField = NSSearchField()
 
@@ -45,6 +54,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     private let sidebarScroll = NSScrollView()
 
     private let threadAvatar = NSImageView()
+    private let threadNetworkBadge = NSTextField(labelWithString: "")
     private let threadHeaderLabel = NSTextField(labelWithString: "Select a conversation")
     private let archiveToggleButton = NSButton(title: "Archive", target: nil, action: nil)
     private let messageTable = NSTableView()
@@ -52,7 +62,13 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     private let composeField = NSTextField()
     private let sendButton = NSButton(title: "Send", target: nil, action: nil)
 
+    private var currentNetworkFilter: NetworkFilter = .all
     private var currentTab: SidebarTab = .chats
+    private var waStatus = "starting"
+    private var tgStatus = "unconfigured"
+    private var savedTGAPIID: Int = 0
+    private var savedTGAPIHash: String = ""
+
     private var allChats: [Chat] = []
     private var filteredChats: [Chat] = []
     private var allContacts: [ContactItem] = []
@@ -62,6 +78,9 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
 
     private var qrSheetWindow: NSWindow?
     private var qrViewController: QRViewController?
+
+    private var tgSheetWindow: NSWindow?
+    private var tgAuthController: TelegramAuthViewController?
 
     private static let timeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -83,13 +102,13 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     init(ipc: IPCClient) {
         self.ipc = ipc
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 980, height: 680),
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         win.title = "MacMessenger"
-        win.minSize = NSSize(width: 720, height: 460)
+        win.minSize = NSSize(width: 740, height: 480)
         win.center()
         win.isReleasedWhenClosed = false
         super.init(window: win)
@@ -122,19 +141,33 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             splitView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
         ])
 
-        // LEFT PANE: Status + Sync + Tabs + Search + List
+        // LEFT PANE
         let leftPane = NSView()
         leftPane.translatesAutoresizingMaskIntoConstraints = false
 
-        statusDot.wantsLayer = true
-        statusDot.layer?.cornerRadius = 4
-        statusDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        waDot.wantsLayer = true
+        waDot.layer?.cornerRadius = 4
+        waDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        waDot.toolTip = "WhatsApp status"
+        waDot.translatesAutoresizingMaskIntoConstraints = false
+
+        tgDot.wantsLayer = true
+        tgDot.layer?.cornerRadius = 4
+        tgDot.layer?.backgroundColor = NSColor.systemGray.cgColor
+        tgDot.toolTip = "Telegram status"
+        tgDot.translatesAutoresizingMaskIntoConstraints = false
 
         statusLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        connectTGButton.bezelStyle = .rounded
+        connectTGButton.controlSize = .small
+        connectTGButton.font = NSFont.systemFont(ofSize: 11)
+        connectTGButton.target = self
+        connectTGButton.action = #selector(openTelegramSetupSheet)
+        connectTGButton.translatesAutoresizingMaskIntoConstraints = false
 
         syncButton.bezelStyle = .rounded
         syncButton.controlSize = .small
@@ -143,8 +176,16 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         syncButton.action = #selector(triggerFullSync)
         syncButton.translatesAutoresizingMaskIntoConstraints = false
 
+        networkControl.selectedSegment = 0
+        networkControl.segmentDistribution = .fillEqually
+        networkControl.controlSize = .small
+        networkControl.target = self
+        networkControl.action = #selector(networkFilterChanged)
+        networkControl.translatesAutoresizingMaskIntoConstraints = false
+
         tabControl.selectedSegment = 0
         tabControl.segmentDistribution = .fillEqually
+        tabControl.controlSize = .small
         tabControl.target = self
         tabControl.action = #selector(tabChanged)
         tabControl.translatesAutoresizingMaskIntoConstraints = false
@@ -157,7 +198,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         sidebarCol.resizingMask = .autoresizingMask
         sidebarTable.addTableColumn(sidebarCol)
         sidebarTable.headerView = nil
-        sidebarTable.rowHeight = 60
+        sidebarTable.rowHeight = 62
         sidebarTable.selectionHighlightStyle = .regular
         sidebarTable.dataSource = self
         sidebarTable.delegate = self
@@ -167,27 +208,39 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         sidebarScroll.drawsBackground = false
         sidebarScroll.translatesAutoresizingMaskIntoConstraints = false
 
-        for v in [statusDot, statusLabel, syncButton, tabControl, searchField, sidebarScroll] as [NSView] {
+        for v in [waDot, tgDot, statusLabel, connectTGButton, syncButton, networkControl, tabControl, searchField, sidebarScroll] as [NSView] {
             leftPane.addSubview(v)
         }
 
         NSLayoutConstraint.activate([
-            leftPane.widthAnchor.constraint(greaterThanOrEqualToConstant: 260),
-            leftPane.widthAnchor.constraint(lessThanOrEqualToConstant: 380),
+            leftPane.widthAnchor.constraint(greaterThanOrEqualToConstant: 280),
+            leftPane.widthAnchor.constraint(lessThanOrEqualToConstant: 400),
 
-            statusDot.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor, constant: 12),
-            statusDot.topAnchor.constraint(equalTo: leftPane.topAnchor, constant: 14),
-            statusDot.widthAnchor.constraint(equalToConstant: 8),
-            statusDot.heightAnchor.constraint(equalToConstant: 8),
+            waDot.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor, constant: 12),
+            waDot.topAnchor.constraint(equalTo: leftPane.topAnchor, constant: 14),
+            waDot.widthAnchor.constraint(equalToConstant: 8),
+            waDot.heightAnchor.constraint(equalToConstant: 8),
 
-            statusLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 6),
-            statusLabel.centerYAnchor.constraint(equalTo: statusDot.centerYAnchor),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: syncButton.leadingAnchor, constant: -6),
+            tgDot.leadingAnchor.constraint(equalTo: waDot.trailingAnchor, constant: 4),
+            tgDot.centerYAnchor.constraint(equalTo: waDot.centerYAnchor),
+            tgDot.widthAnchor.constraint(equalToConstant: 8),
+            tgDot.heightAnchor.constraint(equalToConstant: 8),
+
+            statusLabel.leadingAnchor.constraint(equalTo: tgDot.trailingAnchor, constant: 6),
+            statusLabel.centerYAnchor.constraint(equalTo: waDot.centerYAnchor),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: connectTGButton.leadingAnchor, constant: -4),
 
             syncButton.trailingAnchor.constraint(equalTo: leftPane.trailingAnchor, constant: -10),
-            syncButton.centerYAnchor.constraint(equalTo: statusDot.centerYAnchor),
+            syncButton.centerYAnchor.constraint(equalTo: waDot.centerYAnchor),
 
-            tabControl.topAnchor.constraint(equalTo: statusDot.bottomAnchor, constant: 10),
+            connectTGButton.trailingAnchor.constraint(equalTo: syncButton.leadingAnchor, constant: -4),
+            connectTGButton.centerYAnchor.constraint(equalTo: waDot.centerYAnchor),
+
+            networkControl.topAnchor.constraint(equalTo: waDot.bottomAnchor, constant: 10),
+            networkControl.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor, constant: 10),
+            networkControl.trailingAnchor.constraint(equalTo: leftPane.trailingAnchor, constant: -10),
+
+            tabControl.topAnchor.constraint(equalTo: networkControl.bottomAnchor, constant: 6),
             tabControl.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor, constant: 10),
             tabControl.trailingAnchor.constraint(equalTo: leftPane.trailingAnchor, constant: -10),
 
@@ -201,7 +254,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             sidebarScroll.bottomAnchor.constraint(equalTo: leftPane.bottomAnchor)
         ])
 
-        // RIGHT PANE: Thread Header + Message Table + Compose Bar
+        // RIGHT PANE
         let rightPane = NSView()
         rightPane.translatesAutoresizingMaskIntoConstraints = false
 
@@ -214,6 +267,14 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         threadAvatar.layer?.masksToBounds = true
         threadAvatar.translatesAutoresizingMaskIntoConstraints = false
 
+        threadNetworkBadge.font = NSFont.systemFont(ofSize: 9, weight: .bold)
+        threadNetworkBadge.textColor = .white
+        threadNetworkBadge.alignment = .center
+        threadNetworkBadge.wantsLayer = true
+        threadNetworkBadge.layer?.cornerRadius = 4
+        threadNetworkBadge.isHidden = true
+        threadNetworkBadge.translatesAutoresizingMaskIntoConstraints = false
+
         threadHeaderLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
         threadHeaderLabel.lineBreakMode = .byTruncatingTail
         threadHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -225,9 +286,9 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         archiveToggleButton.isHidden = true
         archiveToggleButton.translatesAutoresizingMaskIntoConstraints = false
 
-        headerBar.addSubview(threadAvatar)
-        headerBar.addSubview(threadHeaderLabel)
-        headerBar.addSubview(archiveToggleButton)
+        for v in [threadAvatar, threadNetworkBadge, threadHeaderLabel, archiveToggleButton] as [NSView] {
+            headerBar.addSubview(v)
+        }
 
         let headerSep = NSBox()
         headerSep.boxType = .separator
@@ -282,7 +343,12 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             threadAvatar.widthAnchor.constraint(equalToConstant: 32),
             threadAvatar.heightAnchor.constraint(equalToConstant: 32),
 
-            threadHeaderLabel.leadingAnchor.constraint(equalTo: threadAvatar.trailingAnchor, constant: 10),
+            threadNetworkBadge.leadingAnchor.constraint(equalTo: threadAvatar.trailingAnchor, constant: 10),
+            threadNetworkBadge.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+            threadNetworkBadge.widthAnchor.constraint(equalToConstant: 24),
+            threadNetworkBadge.heightAnchor.constraint(equalToConstant: 16),
+
+            threadHeaderLabel.leadingAnchor.constraint(equalTo: threadNetworkBadge.trailingAnchor, constant: 8),
             threadHeaderLabel.trailingAnchor.constraint(lessThanOrEqualTo: archiveToggleButton.leadingAnchor, constant: -10),
             threadHeaderLabel.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
 
@@ -313,14 +379,19 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
 
         splitView.addArrangedSubview(leftPane)
         splitView.addArrangedSubview(rightPane)
-        splitView.setPosition(300, ofDividerAt: 0)
+        splitView.setPosition(315, ofDividerAt: 0)
     }
 
     // MARK: - Actions
 
     @objc private func triggerFullSync() {
-        statusLabel.stringValue = "Syncing contacts & archives..."
+        statusLabel.stringValue = "Syncing all networks..."
         ipc.send(IPCRequest(cmd: "sync_all"))
+    }
+
+    @objc private func networkFilterChanged() {
+        currentNetworkFilter = NetworkFilter(rawValue: networkControl.selectedSegment) ?? .all
+        applySidebarFilter()
     }
 
     @objc private func tabChanged() {
@@ -334,26 +405,113 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         ipc.send(IPCRequest(cmd: "set_archived", chatID: chatID, archived: !chat.isArchived))
     }
 
+    @objc func openTelegramSetupSheet() {
+        guard let parentWin = window else { return }
+        if tgSheetWindow != nil { return }
+        let vc = TelegramAuthViewController(apiID: savedTGAPIID, apiHash: savedTGAPIHash)
+        vc.onConnectCredentials = { [weak self] apiID, apiHash in
+            self?.savedTGAPIID = apiID
+            self?.savedTGAPIHash = apiHash
+            self?.ipc.send(IPCRequest(cmd: "tg_configure", apiID: apiID, apiHash: apiHash))
+        }
+        vc.onSubmitPassword = { [weak self] pwd in
+            self?.ipc.send(IPCRequest(cmd: "tg_password", password: pwd))
+        }
+        vc.onClose = { [weak self] in
+            self?.dismissTGSheet()
+        }
+        let sheet = NSWindow(contentViewController: vc)
+        sheet.styleMask = [.titled, .closable]
+        sheet.title = "Connect Telegram"
+        tgAuthController = vc
+        tgSheetWindow = sheet
+        parentWin.beginSheet(sheet, completionHandler: nil)
+    }
+
+    func dismissTGSheet() {
+        guard let parentWin = window, let sheet = tgSheetWindow else { return }
+        parentWin.endSheet(sheet)
+        tgSheetWindow = nil
+        tgAuthController = nil
+    }
+
     // MARK: - State updates from IPC
 
     func updateStatus(_ status: String) {
+        waStatus = status
+        if status == "connected" {
+            dismissQRSheet()
+        }
+        refreshStatusBar()
+    }
+
+    func updateTelegramStatus(_ status: String, apiID: Int? = nil, apiHash: String? = nil) {
+        tgStatus = status
+        if let id = apiID, id > 0 { savedTGAPIID = id }
+        if let h = apiHash, !h.isEmpty { savedTGAPIHash = h }
+
         switch status {
         case "connected":
-            statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-            statusLabel.stringValue = "WhatsApp Connected"
-            dismissQRSheet()
-        case "connecting", "starting":
-            statusDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-            statusLabel.stringValue = "Connecting..."
-        case "qr_required":
-            statusDot.layer?.backgroundColor = NSColor.systemBlue.cgColor
-            statusLabel.stringValue = "Scan QR to Link WhatsApp"
-        case "sleeping":
-            statusDot.layer?.backgroundColor = NSColor.systemGray.cgColor
-            statusLabel.stringValue = "Paused for Sleep"
+            dismissTGSheet()
+        case "password_required":
+            if tgSheetWindow == nil {
+                openTelegramSetupSheet()
+            }
+            tgAuthController?.showPasswordPrompt()
         default:
-            statusDot.layer?.backgroundColor = NSColor.systemRed.cgColor
-            statusLabel.stringValue = "Disconnected (\(status))"
+            break
+        }
+        refreshStatusBar()
+    }
+
+    func showTelegramQRCode(_ code: String) {
+        if tgSheetWindow == nil {
+            openTelegramSetupSheet()
+        }
+        tgAuthController?.updateQRCode(code)
+    }
+
+    func showTelegramError(_ message: String) {
+        if let vc = tgAuthController {
+            vc.showError(message)
+        } else {
+            statusLabel.stringValue = message
+        }
+    }
+
+    private func refreshStatusBar() {
+        waDot.layer?.backgroundColor = colorForStatus(waStatus).cgColor
+        tgDot.layer?.backgroundColor = colorForStatus(tgStatus).cgColor
+        connectTGButton.isHidden = (tgStatus == "connected")
+
+        let waShort = shortStatus(waStatus)
+        let tgShort = shortStatus(tgStatus)
+        if tgStatus == "unconfigured" {
+            statusLabel.stringValue = "WA: \(waShort)"
+        } else {
+            statusLabel.stringValue = "WA: \(waShort) · TG: \(tgShort)"
+        }
+    }
+
+    private func colorForStatus(_ st: String) -> NSColor {
+        switch st {
+        case "connected": return .systemGreen
+        case "connecting", "starting": return .systemOrange
+        case "qr_required", "password_required": return .systemBlue
+        case "unconfigured", "sleeping": return .systemGray
+        default: return .systemRed
+        }
+    }
+
+    private func shortStatus(_ st: String) -> String {
+        switch st {
+        case "connected": return "On"
+        case "connecting", "starting": return "..."
+        case "qr_required": return "QR"
+        case "password_required": return "2FA"
+        case "sleeping": return "Sleep"
+        case "unconfigured": return "Off"
+        default: return "Off"
         }
     }
 
@@ -380,18 +538,13 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
 
     func updateChats(_ chats: [Chat]) {
         allChats = chats
-        let archivedCount = chats.filter { $0.isArchived }.count
-        tabControl.setLabel(archivedCount > 0 ? "Archived (\(archivedCount))" : "Archived", forSegment: 1)
         applySidebarFilter()
         refreshThreadHeader()
     }
 
     func updateContacts(_ contacts: [ContactItem]) {
         allContacts = contacts
-        tabControl.setLabel(contacts.isEmpty ? "Contacts" : "Contacts (\(contacts.count))", forSegment: 2)
-        if currentTab == .contacts {
-            applySidebarFilter()
-        }
+        applySidebarFilter()
     }
 
     func updateAvatar(jid: String, path: String) {
@@ -450,10 +603,15 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     private func refreshThreadHeader(fallbackTitle: String? = nil) {
         guard let chatID = selectedChatID else {
             threadAvatar.image = nil
+            threadNetworkBadge.isHidden = true
             threadHeaderLabel.stringValue = "Select a conversation"
             archiveToggleButton.isHidden = true
             return
         }
+        let isTG = chatID.hasPrefix("tg:")
+        styleNetworkBadge(threadNetworkBadge, network: isTG ? "telegram" : "whatsapp")
+        threadNetworkBadge.isHidden = false
+
         if let chat = allChats.first(where: { $0.id == chatID }) {
             threadHeaderLabel.stringValue = chat.title
             threadAvatar.image = MediaManager.shared.cachedImage(atPath: chat.avatarPath, maxDimension: 64)
@@ -467,23 +625,40 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         }
     }
 
+    private func matchesNetworkFilter(_ network: String) -> Bool {
+        switch currentNetworkFilter {
+        case .all: return true
+        case .whatsapp: return network == "whatsapp"
+        case .telegram: return network == "telegram"
+        }
+    }
+
     private func applySidebarFilter() {
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
+        let netChats = allChats.filter { matchesNetworkFilter($0.network) }
+        let archivedCount = netChats.filter { $0.isArchived }.count
+        tabControl.setLabel(archivedCount > 0 ? "Archived (\(archivedCount))" : "Archived", forSegment: 1)
+
+        let netContacts = allContacts.filter { matchesNetworkFilter($0.network) }
+        tabControl.setLabel(netContacts.isEmpty ? "Contacts" : "Contacts (\(netContacts.count))", forSegment: 2)
+
         switch currentTab {
         case .chats:
-            let base = allChats.filter { !$0.isArchived }
+            let base = netChats.filter { !$0.isArchived }
             filteredChats = query.isEmpty ? base : base.filter {
                 $0.title.lowercased().contains(query) || $0.lastMessage.lowercased().contains(query)
             }
         case .archived:
-            let base = allChats.filter { $0.isArchived }
+            let base = netChats.filter { $0.isArchived }
             filteredChats = query.isEmpty ? base : base.filter {
                 $0.title.lowercased().contains(query) || $0.lastMessage.lowercased().contains(query)
             }
         case .contacts:
-            filteredContacts = query.isEmpty ? allContacts : allContacts.filter {
-                $0.displayName.lowercased().contains(query) || ($0.phone?.lowercased().contains(query) ?? false)
+            filteredContacts = query.isEmpty ? netContacts : netContacts.filter {
+                $0.displayName.lowercased().contains(query)
+                    || ($0.phone?.lowercased().contains(query) ?? false)
+                    || ($0.pushName?.lowercased().contains(query) ?? false)
             }
         }
 
@@ -561,6 +736,28 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         }
     }
 
+    private func styleNetworkBadge(_ badge: NSTextField, network: String) {
+        if network == "telegram" {
+            badge.stringValue = "TG"
+            badge.layer?.backgroundColor = NSColor.systemBlue.cgColor
+        } else {
+            badge.stringValue = "WA"
+            badge.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        }
+    }
+
+    private func makeNetworkPill(network: String) -> NSTextField {
+        let badge = NSTextField(labelWithString: "")
+        badge.font = NSFont.systemFont(ofSize: 8, weight: .bold)
+        badge.textColor = .white
+        badge.alignment = .center
+        badge.wantsLayer = true
+        badge.layer?.cornerRadius = 4
+        styleNetworkBadge(badge, network: network)
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        return badge
+    }
+
     private func makeAvatarView(path: String?, title: String, size: CGFloat) -> NSImageView {
         let iv = NSImageView()
         iv.image = MediaManager.shared.cachedImage(atPath: path, maxDimension: size * 2)
@@ -577,6 +774,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         let cell = NSTableCellView()
 
         let avatar = makeAvatarView(path: chat.avatarPath, title: chat.title, size: 38)
+        let badge = makeNetworkPill(network: chat.network)
 
         let title = NSTextField(labelWithString: chat.title)
         title.font = NSFont.systemFont(ofSize: 13, weight: chat.unreadCount > 0 ? .bold : .medium)
@@ -592,7 +790,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         preview.textColor = .secondaryLabelColor
         preview.lineBreakMode = .byTruncatingTail
 
-        for v in [avatar, title, time, preview] as [NSView] {
+        for v in [avatar, badge, title, time, preview] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             cell.addSubview(v)
         }
@@ -603,15 +801,20 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             avatar.widthAnchor.constraint(equalToConstant: 38),
             avatar.heightAnchor.constraint(equalToConstant: 38),
 
-            title.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 10),
-            title.topAnchor.constraint(equalTo: cell.topAnchor, constant: 11),
+            badge.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 8),
+            badge.topAnchor.constraint(equalTo: cell.topAnchor, constant: 13),
+            badge.widthAnchor.constraint(equalToConstant: 20),
+            badge.heightAnchor.constraint(equalToConstant: 14),
+
+            title.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 5),
+            title.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
             title.trailingAnchor.constraint(lessThanOrEqualTo: time.leadingAnchor, constant: -6),
 
             time.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -10),
             time.centerYAnchor.constraint(equalTo: title.centerYAnchor),
 
-            preview.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 3),
-            preview.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            preview.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 4),
+            preview.leadingAnchor.constraint(equalTo: badge.leadingAnchor),
             preview.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: chat.unreadCount > 0 ? -34 : -10)
         ])
 
@@ -641,18 +844,19 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         let cell = NSTableCellView()
 
         let avatar = makeAvatarView(path: contact.avatarPath, title: contact.displayName, size: 36)
+        let badge = makeNetworkPill(network: contact.network)
 
         let name = NSTextField(labelWithString: contact.displayName)
         name.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         name.lineBreakMode = .byTruncatingTail
 
-        let subtitleText = contact.phone ?? contact.pushName ?? ""
+        let subtitleText = contact.phone?.isEmpty == false ? contact.phone! : (contact.pushName ?? "")
         let sub = NSTextField(labelWithString: subtitleText)
         sub.font = NSFont.systemFont(ofSize: 11)
         sub.textColor = .secondaryLabelColor
         sub.lineBreakMode = .byTruncatingTail
 
-        for v in [avatar, name, sub] as [NSView] {
+        for v in [avatar, badge, name, sub] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             cell.addSubview(v)
         }
@@ -663,12 +867,17 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             avatar.widthAnchor.constraint(equalToConstant: 36),
             avatar.heightAnchor.constraint(equalToConstant: 36),
 
-            name.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 10),
-            name.topAnchor.constraint(equalTo: cell.topAnchor, constant: 12),
+            badge.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 8),
+            badge.topAnchor.constraint(equalTo: cell.topAnchor, constant: 14),
+            badge.widthAnchor.constraint(equalToConstant: 20),
+            badge.heightAnchor.constraint(equalToConstant: 14),
+
+            name.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 5),
+            name.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
             name.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -10),
 
-            sub.topAnchor.constraint(equalTo: name.bottomAnchor, constant: 2),
-            sub.leadingAnchor.constraint(equalTo: name.leadingAnchor),
+            sub.topAnchor.constraint(equalTo: name.bottomAnchor, constant: 3),
+            sub.leadingAnchor.constraint(equalTo: badge.leadingAnchor),
             sub.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -10)
         ])
 
@@ -790,7 +999,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
                     ])
                     stack.addArrangedSubview(container)
 
-                default: // document
+                default:
                     let fn = msg.mediaFilename ?? msg.body
                     let btn = ActionButton(title: "📄 Open \(fn)") {
                         NSWorkspace.shared.open(URL(fileURLWithPath: mPath))
@@ -808,7 +1017,6 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             }
         }
 
-        // Show text body if it's a text message or a photo/video caption (skip generic placeholders when media rendered)
         let hideDefaultPlaceholder = !mType.isEmpty && (msg.body == "Photo" || msg.body == "Video" || msg.body == "Sticker" || msg.body == "Voice Note" || msg.body == "Audio" || msg.body == msg.mediaFilename)
         if !msg.body.isEmpty && !hideDefaultPlaceholder {
             let body = NSTextField(wrappingLabelWithString: msg.body)
