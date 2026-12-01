@@ -48,24 +48,48 @@ struct ContactItem: Codable, Equatable {
     }
 }
 
+struct SearchResultItem: Codable, Equatable {
+    let chatID: String
+    let chatTitle: String
+    let network: String
+    let msgID: String
+    let senderName: String
+    let body: String
+    let timestamp: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case network, body, timestamp
+        case chatID = "chat_id"
+        case chatTitle = "chat_title"
+        case msgID = "msg_id"
+        case senderName = "sender_name"
+    }
+}
+
 struct ChatMessage: Codable, Equatable {
     let id: String
     let chatID: String
     let network: String
     let senderID: String
     let senderName: String
-    let body: String
+    var body: String
     let timestamp: Int64
     let isFromMe: Bool
-    let mediaType: String?
+    var mediaType: String?
     let mediaMime: String?
     var mediaPath: String?
     let mediaDuration: Int?
     let mediaFilename: String?
     let hasMediaProto: Bool?
+    let replyToID: String?
+    let replyToSender: String?
+    let replyToBody: String?
+    var reactions: [String: String]?
+    var isEdited: Bool?
+    var isDeleted: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id, network, body, timestamp
+        case id, network, body, timestamp, reactions
         case chatID = "chat_id"
         case senderID = "sender_id"
         case senderName = "sender_name"
@@ -76,6 +100,11 @@ struct ChatMessage: Codable, Equatable {
         case mediaDuration = "media_duration"
         case mediaFilename = "media_filename"
         case hasMediaProto = "has_media_proto"
+        case replyToID = "reply_to_id"
+        case replyToSender = "reply_to_sender"
+        case replyToBody = "reply_to_body"
+        case isEdited = "is_edited"
+        case isDeleted = "is_deleted"
     }
 }
 
@@ -85,6 +114,12 @@ struct IPCRequest: Codable {
     let chatID: String?
     let msgID: String?
     let text: String?
+    let query: String?
+    let filePath: String?
+    let replyToID: String?
+    let emoji: String?
+    let isVoice: Bool?
+    let beforeTS: Int64?
     let limit: Int?
     let archived: Bool?
     let muted: Bool?
@@ -95,9 +130,13 @@ struct IPCRequest: Codable {
     let password: String?
 
     enum CodingKeys: String, CodingKey {
-        case cmd, network, text, limit, archived, muted, password
+        case cmd, network, text, query, emoji, limit, archived, muted, password
         case chatID = "chat_id"
         case msgID = "msg_id"
+        case filePath = "file_path"
+        case replyToID = "reply_to_id"
+        case isVoice = "is_voice"
+        case beforeTS = "before_ts"
         case uiVisible = "ui_visible"
         case activeChatID = "active_chat_id"
         case apiID = "api_id"
@@ -110,6 +149,12 @@ struct IPCRequest: Codable {
         chatID: String? = nil,
         msgID: String? = nil,
         text: String? = nil,
+        query: String? = nil,
+        filePath: String? = nil,
+        replyToID: String? = nil,
+        emoji: String? = nil,
+        isVoice: Bool? = nil,
+        beforeTS: Int64? = nil,
         limit: Int? = nil,
         archived: Bool? = nil,
         muted: Bool? = nil,
@@ -124,6 +169,12 @@ struct IPCRequest: Codable {
         self.chatID = chatID
         self.msgID = msgID
         self.text = text
+        self.query = query
+        self.filePath = filePath
+        self.replyToID = replyToID
+        self.emoji = emoji
+        self.isVoice = isVoice
+        self.beforeTS = beforeTS
         self.limit = limit
         self.archived = archived
         self.muted = muted
@@ -151,11 +202,13 @@ struct IPCEvent: Codable {
     let avatarPath: String?
     let apiID: Int?
     let apiHash: String?
+    let hasMore: Bool?
     let chat: Chat?
     let chats: [Chat]?
     let contacts: [ContactItem]?
     let messages: [ChatMessage]?
     let message: ChatMessage?
+    let searchResults: [SearchResultItem]?
 
     enum CodingKeys: String, CodingKey {
         case type, network, status, code, error, body, chat, chats, contacts, messages, message
@@ -168,5 +221,7 @@ struct IPCEvent: Codable {
         case avatarPath = "avatar_path"
         case apiID = "api_id"
         case apiHash = "api_hash"
+        case hasMore = "has_more"
+        case searchResults = "search_results"
     }
 }

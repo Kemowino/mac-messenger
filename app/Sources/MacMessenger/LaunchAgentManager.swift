@@ -34,7 +34,9 @@ enum LaunchAgentManager {
             "LowPriorityIO": true,
             "LowPriorityBackgroundIO": true,
             "EnvironmentVariables": [
-                "GOMEMLIMIT": "128MiB"
+                "GOMEMLIMIT": "64MiB",
+                "GOGC": "200",
+                "GOMAXPROCS": "2"
             ]
         ]
 

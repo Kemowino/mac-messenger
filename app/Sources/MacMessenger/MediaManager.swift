@@ -1,12 +1,13 @@
 import AppKit
 import AVFoundation
 import AVKit
+import ImageIO
 
 final class MediaManager: NSObject, AVAudioPlayerDelegate {
     static let shared = MediaManager()
 
     private let imageCache = NSCache<NSString, NSImage>()
-    private let thumbQueue = DispatchQueue(label: "com.macmessenger.thumbs", qos: .utility)
+    private let decodeQueue = DispatchQueue(label: "com.macmessenger.imageio", qos: .utility, attributes: .concurrent)
 
     private var audioPlayer: AVAudioPlayer?
     private(set) var playingMsgID: String?
@@ -16,19 +17,56 @@ final class MediaManager: NSObject, AVAudioPlayerDelegate {
 
     private override init() {
         super.init()
-        imageCache.countLimit = 250
+        imageCache.countLimit = 300
+        imageCache.totalCostLimit = 48 * 1024 * 1024
     }
 
-    func cachedImage(atPath path: String?, maxDimension: CGFloat = 320) -> NSImage? {
+    /// Fast synchronous memory-cache lookup (never touches disk on the main thread).
+    func cachedImageIfReady(atPath path: String?, maxDimension: CGFloat = 320) -> NSImage? {
         guard let path = path, !path.isEmpty else { return nil }
         let key = "\(path)#\(Int(maxDimension))" as NSString
-        if let hit = imageCache.object(forKey: key) {
-            return hit
+        return imageCache.object(forKey: key)
+    }
+
+    /// Off-main-thread ImageIO thumbnail decoding directly at display pixel dimensions.
+    func loadImage(atPath path: String?, maxDimension: CGFloat = 320, completion: @escaping (NSImage?) -> Void) {
+        guard let path = path, !path.isEmpty else {
+            completion(nil)
+            return
         }
-        guard let img = NSImage(contentsOfFile: path) else { return nil }
-        let scaled = downscaleIfNeeded(img, maxDimension: maxDimension)
-        imageCache.setObject(scaled, forKey: key)
-        return scaled
+        let key = "\(path)#\(Int(maxDimension))" as NSString
+        if let hit = imageCache.object(forKey: key) {
+            completion(hit)
+            return
+        }
+
+        decodeQueue.async { [weak self] in
+            let url = URL(fileURLWithPath: path)
+            var decoded: NSImage?
+
+            let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            if let source = CGImageSourceCreateWithURL(url as CFURL, srcOpts as CFDictionary) {
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: max(Int(maxDimension * 2), 64)
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
+                    decoded = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / 2.0, height: CGFloat(cg.height) / 2.0))
+                }
+            }
+            if decoded == nil {
+                decoded = NSImage(contentsOfFile: path)
+            }
+            if let img = decoded {
+                let cost = Int(img.size.width * img.size.height * 4)
+                self?.imageCache.setObject(img, forKey: key, cost: max(cost, 1024))
+            }
+            DispatchQueue.main.async {
+                completion(decoded)
+            }
+        }
     }
 
     func videoThumbnail(atPath path: String, completion: @escaping (NSImage?) -> Void) {
@@ -37,7 +75,7 @@ final class MediaManager: NSObject, AVAudioPlayerDelegate {
             completion(hit)
             return
         }
-        thumbQueue.async { [weak self] in
+        decodeQueue.async { [weak self] in
             let asset = AVURLAsset(url: URL(fileURLWithPath: path))
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
@@ -47,7 +85,7 @@ final class MediaManager: NSObject, AVAudioPlayerDelegate {
                 result = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
             }
             if let img = result {
-                self?.imageCache.setObject(img, forKey: key)
+                self?.imageCache.setObject(img, forKey: key, cost: 256 * 1024)
             }
             DispatchQueue.main.async {
                 completion(result)
@@ -79,7 +117,6 @@ final class MediaManager: NSObject, AVAudioPlayerDelegate {
                 return
             }
         } catch {
-            // Fallback to opening externally if an unusual codec fails AVAudioPlayer
             NSWorkspace.shared.open(url)
         }
         onAudioStateChanged?(nil)
@@ -95,8 +132,8 @@ final class MediaManager: NSObject, AVAudioPlayerDelegate {
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
             return
         }
-        let maxW: CGFloat = 900
-        let maxH: CGFloat = 700
+        let maxW: CGFloat = 920
+        let maxH: CGFloat = 720
         let ratio = min(1.0, min(maxW / max(img.size.width, 1), maxH / max(img.size.height, 1)))
         let winSize = NSSize(width: max(320, img.size.width * ratio), height: max(240, img.size.height * ratio))
 
@@ -150,26 +187,24 @@ final class MediaManager: NSObject, AVAudioPlayerDelegate {
             return hit
         }
 
-        let img = NSImage(size: NSSize(width: size, height: size))
-        img.lockFocus()
-        let rect = NSRect(x: 0, y: 0, width: size, height: size)
-        let palette: [NSColor] = [.systemBlue, .systemGreen, .systemTeal, .systemIndigo, .systemOrange, .systemPurple]
-        let hash = abs(title.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) })
-        let bg = palette[hash % palette.count].withAlphaComponent(0.85)
-        bg.setFill()
-        NSBezierPath(ovalIn: rect).fill()
+        let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            let palette: [NSColor] = [.systemBlue, .systemGreen, .systemTeal, .systemIndigo, .systemOrange, .systemPurple]
+            let hash = abs(title.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) })
+            let bg = palette[hash % palette.count].withAlphaComponent(0.85)
+            bg.setFill()
+            NSBezierPath(ovalIn: rect).fill()
 
-        let initials = extractInitials(from: title)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: size * 0.38, weight: .semibold),
-            .foregroundColor: NSColor.white
-        ]
-        let str = NSAttributedString(string: initials, attributes: attrs)
-        let strSize = str.size()
-        str.draw(at: NSPoint(x: (size - strSize.width) / 2, y: (size - strSize.height) / 2))
-        img.unlockFocus()
-
-        imageCache.setObject(img, forKey: key)
+            let initials = self.extractInitials(from: title)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: size * 0.38, weight: .semibold),
+                .foregroundColor: NSColor.white
+            ]
+            let str = NSAttributedString(string: initials, attributes: attrs)
+            let strSize = str.size()
+            str.draw(at: NSPoint(x: (size - strSize.width) / 2, y: (size - strSize.height) / 2))
+            return true
+        }
+        imageCache.setObject(img, forKey: key, cost: 8192)
         return img
     }
 
@@ -183,18 +218,5 @@ final class MediaManager: NSObject, AVAudioPlayerDelegate {
             return String(first.prefix(2)).uppercased()
         }
         return "?"
-    }
-
-    private func downscaleIfNeeded(_ img: NSImage, maxDimension: CGFloat) -> NSImage {
-        let w = img.size.width
-        let h = img.size.height
-        guard w > maxDimension || h > maxDimension, w > 0, h > 0 else { return img }
-        let scale = maxDimension / max(w, h)
-        let newSize = NSSize(width: floor(w * scale), height: floor(h * scale))
-        let out = NSImage(size: newSize)
-        out.lockFocus()
-        img.draw(in: NSRect(origin: .zero, size: newSize), from: .zero, operation: .copy, fraction: 1.0)
-        out.unlockFocus()
-        return out
     }
 }

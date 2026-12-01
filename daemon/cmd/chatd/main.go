@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -38,8 +39,10 @@ func isTelegramChat(chatID string) bool {
 }
 
 func main() {
-	// Keep Go heap strictly bounded across both WhatsApp and Telegram engines.
-	debug.SetMemoryLimit(128 << 20)
+	// Phase 2 runtime hardening: cap OS threads & reduce background GC wakeups while keeping RAM tight.
+	runtime.GOMAXPROCS(2)
+	debug.SetGCPercent(200)
+	debug.SetMemoryLimit(64 << 20)
 
 	dir, err := dataDir()
 	if err != nil {
@@ -65,7 +68,6 @@ func main() {
 	var wa *whatsapp.Bridge
 	var tgBridge *telegram.Bridge
 
-	// Full snapshot broadcast (used ONLY on full syncs, and ONLY to visible windows).
 	broadcastChatsSnapshot := func() {
 		if server == nil || server.VisibleClientCount() == 0 {
 			return
@@ -75,7 +77,6 @@ func main() {
 		}
 	}
 
-	// Single-row delta broadcast: O(1) SQLite PK lookup, zero work if UI is hidden in App Nap!
 	broadcastChatDelta := func(chatID string) {
 		if server == nil || chatID == "" || server.VisibleClientCount() == 0 {
 			return
@@ -90,6 +91,19 @@ func main() {
 		}
 	}
 
+	broadcastMessageUpdated := func(msg storage.Message) {
+		if server == nil {
+			return
+		}
+		server.BroadcastToChat(msg.ChatID, ipc.Event{
+			Type:    "message_updated",
+			Network: msg.Network,
+			ChatID:  msg.ChatID,
+			MsgID:   msg.ID,
+			Message: msg,
+		})
+	}
+
 	broadcastContactsSnapshot := func() {
 		if server == nil || server.VisibleClientCount() == 0 {
 			return
@@ -99,12 +113,10 @@ func main() {
 		}
 	}
 
-	// Unified incoming message router respecting App Nap hibernation & mute filtering.
 	handleIncomingForIPC := func(network string, msg storage.Message, chatTitle string, muted bool) {
 		if server == nil {
 			return
 		}
-		// 1. If a visible UI window is open, send a 1-row chat delta + message only to the active thread.
 		if server.VisibleClientCount() > 0 {
 			broadcastChatDelta(msg.ChatID)
 			server.BroadcastToChat(msg.ChatID, ipc.Event{
@@ -115,16 +127,12 @@ func main() {
 				Message:  msg,
 			})
 		}
-
-		// 2. Notification path: NEVER wake a hidden UI for muted chats or own messages.
 		if muted || msg.IsFromMe {
 			return
 		}
-		// If the user is already staring at this exact chat in a visible window, skip notification.
 		if server.IsChatOpenInVisibleUI(msg.ChatID) {
 			return
 		}
-		// Send tiny notification-only packet so hidden AppKit posts a banner without touching NSTableView.
 		server.Broadcast(ipc.Event{
 			Type:       "notify",
 			Network:    network,
@@ -150,6 +158,7 @@ func main() {
 		OnNewMessage: func(msg storage.Message, chatTitle string, muted bool) {
 			handleIncomingForIPC("whatsapp", msg, chatTitle, muted)
 		},
+		OnMessageUpdated:  broadcastMessageUpdated,
 		OnChatDelta:       broadcastChatDelta,
 		OnChatsUpdated:    broadcastChatsSnapshot,
 		OnContactsUpdated: broadcastContactsSnapshot,
@@ -206,11 +215,18 @@ func main() {
 		OnNewMessage: func(msg storage.Message, chatTitle string, muted bool) {
 			handleIncomingForIPC("telegram", msg, chatTitle, muted)
 		},
-		OnChatDelta: broadcastChatDelta,
+		OnMessageUpdated: broadcastMessageUpdated,
+		OnChatDelta:      broadcastChatDelta,
 		OnMessagesSynced: func(chatID string) {
 			if server != nil && server.IsChatOpenInVisibleUI(chatID) {
-				if msgs, err := db.ListMessages(chatID, 150); err == nil {
-					server.BroadcastToChat(chatID, ipc.Event{Type: "messages", Network: "telegram", ChatID: chatID, Messages: msgs})
+				if msgs, err := db.ListMessagesPage(chatID, 0, 50); err == nil {
+					server.BroadcastToChat(chatID, ipc.Event{
+						Type:     "messages",
+						Network:  "telegram",
+						ChatID:   chatID,
+						Messages: msgs,
+						HasMore:  len(msgs) >= 50,
+					})
 				}
 				broadcastChatDelta(chatID)
 			}
@@ -294,15 +310,19 @@ func main() {
 			wasVisible := c.IsUIVisible()
 			c.SetUIState(visible, req.ActiveChatID)
 
-			// When waking back up from App Nap, push a fresh snapshot immediately.
 			if visible && !wasVisible {
 				sendStatusSnapshot(c)
 				if chats, err := db.ListChats(400); err == nil {
 					_ = c.Send(ipc.Event{Type: "chats", Chats: chats})
 				}
 				if req.ActiveChatID != "" {
-					if msgs, err := db.ListMessages(req.ActiveChatID, 150); err == nil {
-						_ = c.Send(ipc.Event{Type: "messages", ChatID: req.ActiveChatID, Messages: msgs})
+					if msgs, err := db.ListMessagesPage(req.ActiveChatID, 0, 50); err == nil {
+						_ = c.Send(ipc.Event{
+							Type:     "messages",
+							ChatID:   req.ActiveChatID,
+							Messages: msgs,
+							HasMore:  len(msgs) >= 50,
+						})
 					}
 				}
 			}
@@ -325,20 +345,61 @@ func main() {
 
 		case "get_messages":
 			c.SetUIState(c.IsUIVisible(), req.ChatID)
-			msgs, err := db.ListMessages(req.ChatID, req.Limit)
+			limit := req.Limit
+			if limit <= 0 {
+				limit = 50
+			}
+			msgs, err := db.ListMessagesPage(req.ChatID, 0, limit)
 			if err != nil {
 				_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
 				return
 			}
-			_ = c.Send(ipc.Event{Type: "messages", ChatID: req.ChatID, Messages: msgs})
+			_ = c.Send(ipc.Event{
+				Type:     "messages",
+				ChatID:   req.ChatID,
+				Messages: msgs,
+				HasMore:  len(msgs) >= limit,
+			})
 			if isTelegramChat(req.ChatID) {
-				go tgBridge.FetchHistory(req.ChatID, 60)
+				go tgBridge.FetchHistory(req.ChatID, 0, 50)
 				go tgBridge.DownloadPendingMediaForChat(req.ChatID)
 				go tgBridge.EnsureAvatar(req.ChatID)
 			} else {
 				go wa.DownloadPendingMediaForChat(req.ChatID)
 				go wa.EnsureAvatar(req.ChatID)
 			}
+
+		case "load_older_messages":
+			limit := req.Limit
+			if limit <= 0 {
+				limit = 50
+			}
+			msgs, err := db.ListMessagesPage(req.ChatID, req.BeforeTS, limit)
+			if err != nil {
+				_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
+				return
+			}
+			_ = c.Send(ipc.Event{
+				Type:     "older_messages",
+				ChatID:   req.ChatID,
+				Messages: msgs,
+				HasMore:  len(msgs) >= limit,
+			})
+			if isTelegramChat(req.ChatID) && len(msgs) < limit {
+				// Ask Telegram servers for older messages if local cache reached the end.
+				offsetID := telegram.ParseMsgNum(req.MsgID)
+				if offsetID > 0 {
+					go tgBridge.FetchHistory(req.ChatID, offsetID, 50)
+				}
+			}
+
+		case "search_messages":
+			results, err := db.SearchMessages(req.Query, req.Network, req.Limit)
+			if err != nil {
+				_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
+				return
+			}
+			_ = c.Send(ipc.Event{Type: "search_results", SearchResults: results})
 
 		case "download_media":
 			if req.MsgID != "" {
@@ -405,6 +466,12 @@ func main() {
 		case "mark_read":
 			_ = db.MarkChatRead(req.ChatID)
 			broadcastChatDelta(req.ChatID)
+			// Phase 4: Two-way read receipt sync back to phone.
+			if isTelegramChat(req.ChatID) {
+				go tgBridge.MarkRead(req.ChatID)
+			} else {
+				go wa.MarkRead(req.ChatID)
+			}
 
 		case "send_message":
 			var (
@@ -412,9 +479,9 @@ func main() {
 				err error
 			)
 			if isTelegramChat(req.ChatID) {
-				msg, err = tgBridge.SendText(req.ChatID, req.Text)
+				msg, err = tgBridge.SendText(req.ChatID, req.Text, req.ReplyToID)
 			} else {
-				msg, err = wa.SendText(req.ChatID, req.Text)
+				msg, err = wa.SendText(req.ChatID, req.Text, req.ReplyToID)
 			}
 			if err != nil {
 				_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
@@ -427,6 +494,90 @@ func main() {
 				Message: msg,
 			})
 			broadcastChatDelta(msg.ChatID)
+
+		case "send_media":
+			go func(r ipc.Request) {
+				var (
+					msg storage.Message
+					err error
+				)
+				if isTelegramChat(r.ChatID) {
+					msg, err = tgBridge.SendMedia(r.ChatID, r.FilePath, r.Text, r.ReplyToID, r.IsVoice)
+				} else {
+					msg, err = wa.SendMedia(r.ChatID, r.FilePath, r.Text, r.ReplyToID, r.IsVoice)
+				}
+				if err != nil {
+					_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
+					return
+				}
+				server.BroadcastToChat(msg.ChatID, ipc.Event{
+					Type:    "new_message",
+					Network: msg.Network,
+					ChatID:  msg.ChatID,
+					Message: msg,
+				})
+				broadcastChatDelta(msg.ChatID)
+			}(req)
+
+		case "react_message":
+			go func(r ipc.Request) {
+				var (
+					updated *storage.Message
+					err     error
+				)
+				if isTelegramChat(r.ChatID) {
+					updated, err = tgBridge.SendReaction(r.ChatID, r.MsgID, r.Emoji)
+				} else {
+					updated, err = wa.SendReaction(r.ChatID, r.MsgID, r.Emoji)
+				}
+				if err != nil {
+					_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
+					return
+				}
+				if updated != nil {
+					broadcastMessageUpdated(*updated)
+				}
+			}(req)
+
+		case "edit_message":
+			go func(r ipc.Request) {
+				var (
+					updated *storage.Message
+					err     error
+				)
+				if isTelegramChat(r.ChatID) {
+					updated, err = tgBridge.EditMessage(r.ChatID, r.MsgID, r.Text)
+				} else {
+					updated, err = wa.EditMessage(r.ChatID, r.MsgID, r.Text)
+				}
+				if err != nil {
+					_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
+					return
+				}
+				if updated != nil {
+					broadcastMessageUpdated(*updated)
+				}
+			}(req)
+
+		case "delete_message":
+			go func(r ipc.Request) {
+				var (
+					updated *storage.Message
+					err     error
+				)
+				if isTelegramChat(r.ChatID) {
+					updated, err = tgBridge.DeleteMessage(r.ChatID, r.MsgID)
+				} else {
+					updated, err = wa.DeleteMessage(r.ChatID, r.MsgID)
+				}
+				if err != nil {
+					_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
+					return
+				}
+				if updated != nil {
+					broadcastMessageUpdated(*updated)
+				}
+			}(req)
 
 		case "tg_configure":
 			if err := tgBridge.Configure(req.APIID, req.APIHash); err != nil {
@@ -466,7 +617,7 @@ func main() {
 	go server.Serve()
 	wa.Start()
 	tgBridge.Start()
-	log.Printf("chatd: ready on %s", sock)
+	log.Printf("chatd: ready on %s (GOMAXPROCS=2, GOGC=200, GOMEMLIMIT=64MiB)", sock)
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR1)

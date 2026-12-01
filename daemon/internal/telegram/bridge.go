@@ -9,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"mime"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,12 +22,15 @@ import (
 
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth/qrlogin"
+	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
 	"macmessenger/daemon/internal/media"
 	"macmessenger/daemon/internal/storage"
 )
+
+const tgAvatarNegativeCacheTTL = 7 * 24 * 3600
 
 type Config struct {
 	APIID   int    `json:"api_id"`
@@ -36,6 +42,7 @@ type Callbacks struct {
 	OnQR              func(code string)
 	OnError           func(errMsg string)
 	OnNewMessage      func(msg storage.Message, chatTitle string, muted bool)
+	OnMessageUpdated  func(msg storage.Message)
 	OnChatDelta       func(chatID string)
 	OnMessagesSynced  func(chatID string)
 	OnChatsUpdated    func()
@@ -102,8 +109,8 @@ func NewBridge(ctx context.Context, dataDir string, db *storage.Store, cb Callba
 		cb:             cb,
 		status:         "unconfigured",
 		passwordCh:     make(chan string, 1),
-		dlSem:          make(chan struct{}, 3),
-		avatarSem:      make(chan struct{}, 3),
+		dlSem:          make(chan struct{}, 2),
+		avatarSem:      make(chan struct{}, 2),
 		avatarInFlight: make(map[string]bool),
 		mediaInFlight:  make(map[string]bool),
 	}
@@ -176,7 +183,6 @@ func (b *Bridge) SubmitPassword(pwd string) {
 	select {
 	case b.passwordCh <- pwd:
 	default:
-		// Replace stale entry
 		select {
 		case <-b.passwordCh:
 		default:
@@ -257,8 +263,6 @@ func (b *Bridge) Logout() error {
 	b.Disconnect()
 	_ = os.Remove(b.sessionPath)
 	b.setStatus("disconnected")
-
-	// Immediately restart so a fresh QR code is generated if credentials exist.
 	b.Start()
 	return nil
 }
@@ -277,6 +281,29 @@ func (b *Bridge) runLoop(ctx context.Context, gen uint64, cfg Config) {
 		b.handleIncomingMessage(u.Message, e)
 		return nil
 	})
+	dispatcher.OnEditMessage(func(uCtx context.Context, e tg.Entities, u *tg.UpdateEditMessage) error {
+		b.handleEditedMessage(u.Message, e)
+		return nil
+	})
+	dispatcher.OnEditChannelMessage(func(uCtx context.Context, e tg.Entities, u *tg.UpdateEditChannelMessage) error {
+		b.handleEditedMessage(u.Message, e)
+		return nil
+	})
+	dispatcher.OnMessageReactions(func(uCtx context.Context, e tg.Entities, u *tg.UpdateMessageReactions) error {
+		b.handleReactionsUpdate(u)
+		return nil
+	})
+	dispatcher.OnDeleteChannelMessages(func(uCtx context.Context, e tg.Entities, u *tg.UpdateDeleteChannelMessages) error {
+		chatID := channelChatID(u.ChannelID)
+		for _, id := range u.Messages {
+			if updated, err := b.db.MarkMessageDeleted("telegram", fmt.Sprintf("%s:%d", chatID, id)); err == nil && updated != nil {
+				if b.cb.OnMessageUpdated != nil {
+					b.cb.OnMessageUpdated(*updated)
+				}
+			}
+		}
+		return nil
+	})
 	dispatcher.OnNotifySettings(func(uCtx context.Context, e tg.Entities, u *tg.UpdateNotifySettings) error {
 		b.handleNotifySettingsUpdate(u)
 		return nil
@@ -288,7 +315,7 @@ func (b *Bridge) runLoop(ctx context.Context, gen uint64, cfg Config) {
 		Device: telegram.DeviceConfig{
 			DeviceModel:   "MacBook Pro",
 			SystemVersion: "macOS",
-			AppVersion:    "0.3.0",
+			AppVersion:    "1.0.0",
 		},
 		Resolver: telegram.TDesktopResolver(),
 	})
@@ -363,7 +390,6 @@ func (b *Bridge) runLoop(ctx context.Context, gen uint64, cfg Config) {
 		if b.cb.OnError != nil {
 			b.cb.OnError("Telegram: " + err.Error())
 		}
-		// Auto-retry cleanly after brief backoff if still configured and awake
 		time.Sleep(5 * time.Second)
 		b.mu.RLock()
 		shouldRetry := (b.runGen == gen) && !b.sleeping && b.cfg.APIID > 0 && b.parentCtx.Err() == nil
@@ -410,6 +436,8 @@ func (b *Bridge) SyncAll() {
 	if b.cb.OnChatsUpdated != nil {
 		b.cb.OnChatsUpdated()
 	}
+
+	debug.FreeOSMemory()
 }
 
 func (b *Bridge) syncDialogsFolder(cli *telegram.Client, folderID int, archived bool) {
@@ -446,13 +474,16 @@ func (b *Bridge) syncDialogsFolder(cli *telegram.Client, folderID int, archived 
 	chatsByID := make(map[int64]*tg.Chat, len(rawChats))
 	channelsByID := make(map[int64]*tg.Channel, len(rawChats))
 	msgsByID := make(map[int]*tg.Message, len(rawMsgs))
+	contactBatch := make([]storage.ContactBatchItem, 0, len(rawUsers))
 
 	for _, u := range rawUsers {
 		if user, ok := u.(*tg.User); ok {
 			usersByID[user.ID] = user
-			b.storeUserPeerAndContact(user)
+			contactBatch = append(contactBatch, b.prepareUserPeerAndContact(user))
 		}
 	}
+	_ = b.db.UpsertContactsBatch(contactBatch)
+
 	for _, c := range rawChats {
 		switch ch := c.(type) {
 		case *tg.Chat:
@@ -468,6 +499,8 @@ func (b *Bridge) syncDialogsFolder(cli *telegram.Client, folderID int, archived 
 			msgsByID[msg.ID] = msg
 		}
 	}
+
+	msgBatch := make([]storage.MessageBatchItem, 0, len(dialogs))
 
 	for _, dc := range dialogs {
 		dlg, ok := dc.(*tg.Dialog)
@@ -509,13 +542,17 @@ func (b *Bridge) syncDialogsFolder(cli *telegram.Client, folderID int, archived 
 		_ = b.db.SetChatArchived(chatID, isArch)
 		_ = b.db.SetChatMute(chatID, isMuted, muteUntil)
 
-		// Store the top message itself so opening the chat shows content immediately.
 		if topMsg, ok := msgsByID[dlg.TopMessage]; ok && topMsg != nil {
-			b.storeTGMessage(topMsg, chatID, usersByID, chatsByID, channelsByID, false)
+			if item, ok := buildTGMessageBatchItem(topMsg, chatID, usersByID, chatsByID, channelsByID); ok {
+				msgBatch = append(msgBatch, item)
+			}
 		}
 
-		go b.EnsureAvatar(chatID)
+		if b.db.ShouldCheckAvatar(chatID, tgAvatarNegativeCacheTTL) {
+			go b.EnsureAvatar(chatID)
+		}
 	}
+	_, _ = b.db.InsertMessagesBatch(msgBatch)
 }
 
 func (b *Bridge) syncContacts(cli *telegram.Client) {
@@ -524,22 +561,23 @@ func (b *Bridge) syncContacts(cli *telegram.Client) {
 
 	res, err := cli.API().ContactsGetContacts(ctx, 0)
 	if err != nil {
-		log.Printf("telegram: ContactsGetContacts error: %v", err)
 		return
 	}
 	cc, ok := res.(*tg.ContactsContacts)
 	if !ok {
 		return
 	}
+	batch := make([]storage.ContactBatchItem, 0, len(cc.Users))
 	for _, u := range cc.Users {
 		if user, ok := u.(*tg.User); ok {
-			b.storeUserPeerAndContact(user)
-			go b.EnsureAvatar(userChatID(user.ID))
+			batch = append(batch, b.prepareUserPeerAndContact(user))
 		}
 	}
+	_ = b.db.UpsertContactsBatch(batch)
 }
 
-func (b *Bridge) FetchHistory(chatID string, limit int) {
+// FetchHistory supports both initial open (offsetMsgID == 0) and scroll-up pagination (offsetMsgID > 0).
+func (b *Bridge) FetchHistory(chatID string, offsetMsgID int, limit int) {
 	b.mu.RLock()
 	cli := b.client
 	b.mu.RUnlock()
@@ -558,11 +596,11 @@ func (b *Bridge) FetchHistory(chatID string, limit int) {
 	defer cancel()
 
 	res, err := cli.API().MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
-		Peer:  inputPeer,
-		Limit: limit,
+		Peer:     inputPeer,
+		OffsetID: offsetMsgID,
+		Limit:    limit,
 	})
 	if err != nil {
-		log.Printf("telegram: GetHistory(%s) error: %v", chatID, err)
 		return
 	}
 
@@ -584,13 +622,16 @@ func (b *Bridge) FetchHistory(chatID string, limit int) {
 	usersByID := make(map[int64]*tg.User, len(rawUsers))
 	chatsByID := make(map[int64]*tg.Chat, len(rawChats))
 	channelsByID := make(map[int64]*tg.Channel, len(rawChats))
+	contactBatch := make([]storage.ContactBatchItem, 0, len(rawUsers))
 
 	for _, u := range rawUsers {
 		if user, ok := u.(*tg.User); ok {
 			usersByID[user.ID] = user
-			b.storeUserPeerAndContact(user)
+			contactBatch = append(contactBatch, b.prepareUserPeerAndContact(user))
 		}
 	}
+	_ = b.db.UpsertContactsBatch(contactBatch)
+
 	for _, c := range rawChats {
 		switch ch := c.(type) {
 		case *tg.Chat:
@@ -602,18 +643,18 @@ func (b *Bridge) FetchHistory(chatID string, limit int) {
 		}
 	}
 
-	insertedAny := false
+	msgBatch := make([]storage.MessageBatchItem, 0, len(rawMsgs))
 	for _, mc := range rawMsgs {
 		msg, ok := mc.(*tg.Message)
 		if !ok {
 			continue
 		}
-		if _, inserted := b.storeTGMessage(msg, chatID, usersByID, chatsByID, channelsByID, false); inserted {
-			insertedAny = true
+		if item, ok := buildTGMessageBatchItem(msg, chatID, usersByID, chatsByID, channelsByID); ok {
+			msgBatch = append(msgBatch, item)
 		}
 	}
 
-	if insertedAny && b.cb.OnMessagesSynced != nil {
+	if n, _ := b.db.InsertMessagesBatch(msgBatch); n > 0 && b.cb.OnMessagesSynced != nil {
 		b.cb.OnMessagesSynced(chatID)
 	}
 	go b.DownloadPendingMediaForChat(chatID)
@@ -625,11 +666,13 @@ func (b *Bridge) handleIncomingMessage(mc tg.MessageClass, entities tg.Entities)
 		return
 	}
 
+	contactBatch := make([]storage.ContactBatchItem, 0, len(entities.Users))
 	for _, user := range entities.Users {
 		if user != nil {
-			b.storeUserPeerAndContact(user)
+			contactBatch = append(contactBatch, b.prepareUserPeerAndContact(user))
 		}
 	}
+	_ = b.db.UpsertContactsBatch(contactBatch)
 	for _, ch := range entities.Chats {
 		if ch != nil {
 			b.storeChatPeer(ch)
@@ -653,10 +696,15 @@ func (b *Bridge) handleIncomingMessage(mc tg.MessageClass, entities tg.Entities)
 		IsGroup: isGroup,
 	})
 
-	stored, inserted := b.storeTGMessage(msg, chatID, entities.Users, entities.Chats, entities.Channels, true)
-	if !inserted {
+	item, ok := buildTGMessageBatchItem(msg, chatID, entities.Users, entities.Chats, entities.Channels)
+	if !ok {
 		return
 	}
+	inserted, err := b.db.InsertMessage(item.Msg, item.MediaProto, true)
+	if err != nil || !inserted {
+		return
+	}
+	stored := item.Msg
 
 	muted := b.db.IsChatMuted(chatID)
 	chatOpen := b.cb.IsChatOpenInUI != nil && b.cb.IsChatOpenInUI(chatID)
@@ -676,17 +724,54 @@ func (b *Bridge) handleIncomingMessage(mc tg.MessageClass, entities tg.Entities)
 	}
 }
 
-func (b *Bridge) storeTGMessage(
+func (b *Bridge) handleEditedMessage(mc tg.MessageClass, entities tg.Entities) {
+	msg, ok := mc.(*tg.Message)
+	if !ok {
+		return
+	}
+	chatID, _, _ := resolvePeerMeta(msg.PeerID, entities.Users, entities.Chats, entities.Channels)
+	if chatID == "" {
+		return
+	}
+	msgID := fmt.Sprintf("%s:%d", chatID, msg.ID)
+	info := extractTGMessageInfo(msg)
+	if info.Body == "" {
+		return
+	}
+	if updated, err := b.db.EditMessageBody("telegram", msgID, info.Body); err == nil && updated != nil {
+		if b.cb.OnMessageUpdated != nil {
+			b.cb.OnMessageUpdated(*updated)
+		}
+	}
+}
+
+func (b *Bridge) handleReactionsUpdate(u *tg.UpdateMessageReactions) {
+	if u == nil {
+		return
+	}
+	chatID, _, _ := resolvePeerMeta(u.Peer, nil, nil, nil)
+	if chatID == "" {
+		return
+	}
+	msgID := fmt.Sprintf("%s:%d", chatID, u.MsgID)
+	reactMap := extractTGReactions(&u.Reactions)
+	if updated, err := b.db.ReplaceReactions("telegram", msgID, reactMap); err == nil && updated != nil {
+		if b.cb.OnMessageUpdated != nil {
+			b.cb.OnMessageUpdated(*updated)
+		}
+	}
+}
+
+func buildTGMessageBatchItem(
 	msg *tg.Message,
 	chatID string,
 	users map[int64]*tg.User,
 	chats map[int64]*tg.Chat,
 	channels map[int64]*tg.Channel,
-	incrementUnread bool,
-) (storage.Message, bool) {
+) (storage.MessageBatchItem, bool) {
 	info := extractTGMessageInfo(msg)
 	if info.Body == "" && info.MediaType == "" {
-		return storage.Message{}, false
+		return storage.MessageBatchItem{}, false
 	}
 
 	senderID := chatID
@@ -714,6 +799,16 @@ func (b *Bridge) storeTGMessage(
 		protoBytes, _ = json.Marshal(info.Meta)
 	}
 
+	replyToID := ""
+	if rh, ok := msg.ReplyTo.(*tg.MessageReplyHeader); ok && rh != nil && rh.ReplyToMsgID > 0 {
+		replyToID = fmt.Sprintf("%s:%d", chatID, rh.ReplyToMsgID)
+	}
+
+	var reactMap map[string]string
+	if r, ok := msg.GetReactions(); ok {
+		reactMap = extractTGReactions(&r)
+	}
+
 	msgID := fmt.Sprintf("%s:%d", chatID, msg.ID)
 	stored := storage.Message{
 		ID:            msgID,
@@ -729,16 +824,78 @@ func (b *Bridge) storeTGMessage(
 		MediaDuration: info.MediaDuration,
 		MediaFilename: info.MediaFilename,
 		HasMediaProto: len(protoBytes) > 0,
+		ReplyToID:     replyToID,
+		Reactions:     reactMap,
+		IsEdited:      msg.EditDate > 0,
 	}
-
-	inserted, err := b.db.InsertMessage(stored, protoBytes, incrementUnread)
-	if err != nil {
-		return stored, false
-	}
-	return stored, inserted
+	return storage.MessageBatchItem{Msg: stored, MediaProto: protoBytes}, true
 }
 
-func (b *Bridge) SendText(chatID, text string) (storage.Message, error) {
+func extractTGReactions(mr *tg.MessageReactions) map[string]string {
+	if mr == nil || len(mr.Results) == 0 {
+		return nil
+	}
+	out := make(map[string]string)
+	idx := 0
+	for _, rc := range mr.Results {
+		if re, ok := rc.Reaction.(*tg.ReactionEmoji); ok && re != nil && re.Emoticon != "" {
+			for i := 0; i < rc.Count && i < 12; i++ {
+				key := fmt.Sprintf("r%d", idx)
+				if i == 0 && rc.ChosenOrder > 0 {
+					key = "me"
+				}
+				out[key] = re.Emoticon
+				idx++
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// MarkRead syncs read state back to Telegram (handles both regular chats and channels/supergroups).
+func (b *Bridge) MarkRead(chatID string) {
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil {
+		return
+	}
+	rec, err := b.db.GetTGPeer(chatID)
+	if err != nil || rec == nil {
+		return
+	}
+	latest, err := b.db.GetLatestMessage(chatID)
+	if err != nil || latest == nil {
+		return
+	}
+	maxID := parseTGMsgNum(latest.ID)
+	if maxID <= 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(b.parentCtx, 10*time.Second)
+	defer cancel()
+	if rec.PeerType == "channel" {
+		_, _ = cli.API().ChannelsReadHistory(ctx, &tg.ChannelsReadHistoryRequest{
+			Channel: &tg.InputChannel{ChannelID: rec.PeerID, AccessHash: rec.AccessHash},
+			MaxID:   maxID,
+		})
+		return
+	}
+	peer, err := buildInputPeer(rec)
+	if err != nil {
+		return
+	}
+	_, _ = cli.API().MessagesReadHistory(ctx, &tg.MessagesReadHistoryRequest{
+		Peer:  peer,
+		MaxID: maxID,
+	})
+}
+
+func (b *Bridge) SendText(chatID, text, replyToID string) (storage.Message, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return storage.Message{}, errors.New("empty message")
@@ -759,13 +916,18 @@ func (b *Bridge) SendText(chatID, text string) (storage.Message, error) {
 		rnd = time.Now().UnixNano()
 	}
 
-	ctx, cancel := context.WithTimeout(b.parentCtx, 15*time.Second)
-	defer cancel()
-	updates, err := cli.API().MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+	req := &tg.MessagesSendMessageRequest{
 		Peer:     peer,
 		Message:  text,
 		RandomID: rnd,
-	})
+	}
+	if replyNum := parseTGMsgNum(replyToID); replyNum > 0 {
+		req.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: replyNum})
+	}
+
+	ctx, cancel := context.WithTimeout(b.parentCtx, 15*time.Second)
+	defer cancel()
+	updates, err := cli.API().MessagesSendMessage(ctx, req)
 	if err != nil {
 		return storage.Message{}, err
 	}
@@ -785,9 +947,253 @@ func (b *Bridge) SendText(chatID, text string) (storage.Message, error) {
 		Body:       text,
 		Timestamp:  time.Now().Unix(),
 		IsFromMe:   true,
+		ReplyToID:  replyToID,
 	}
 	_, _ = b.db.InsertMessage(msg, nil, false)
+	if saved, err := b.db.GetMessageByID("telegram", msgID); err == nil && saved != nil {
+		return *saved, nil
+	}
 	return msg, nil
+}
+
+func (b *Bridge) SendMedia(chatID, filePath, caption, replyToID string, isVoice bool) (storage.Message, error) {
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil {
+		return storage.Message{}, errors.New("telegram not connected")
+	}
+	peer, err := b.inputPeerForChat(chatID)
+	if err != nil {
+		return storage.Message{}, err
+	}
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return storage.Message{}, err
+	}
+	if len(data) == 0 {
+		return storage.Message{}, errors.New("empty file")
+	}
+
+	fileName := filepath.Base(filePath)
+	ext := strings.ToLower(filepath.Ext(fileName))
+	mimeType := mime.TypeByExtension(ext)
+	if mimeType == "" {
+		mimeType = http.DetectContentType(data)
+	}
+	caption = strings.TrimSpace(caption)
+
+	ctx, cancel := context.WithTimeout(b.parentCtx, 60*time.Second)
+	defer cancel()
+
+	u := uploader.NewUploader(cli.API())
+	uploadedFile, err := u.FromPath(ctx, filePath)
+	if err != nil {
+		return storage.Message{}, fmt.Errorf("telegram upload failed: %w", err)
+	}
+
+	mediaKind := classifyTGOutgoing(ext, mimeType, isVoice)
+	var inputMedia tg.InputMediaClass
+	body := caption
+
+	switch mediaKind {
+	case "image":
+		if body == "" {
+			body = "Photo"
+		}
+		inputMedia = &tg.InputMediaUploadedPhoto{File: uploadedFile}
+	case "audio":
+		if isVoice {
+			body = "Voice Note"
+		} else {
+			body = "Audio"
+		}
+		inputMedia = &tg.InputMediaUploadedDocument{
+			File:     uploadedFile,
+			MimeType: mimeType,
+			Attributes: []tg.DocumentAttributeClass{
+				&tg.DocumentAttributeAudio{Voice: isVoice, Duration: 1},
+				&tg.DocumentAttributeFilename{FileName: fileName},
+			},
+		}
+	case "video":
+		if body == "" {
+			body = "Video"
+		}
+		inputMedia = &tg.InputMediaUploadedDocument{
+			File:     uploadedFile,
+			MimeType: mimeType,
+			Attributes: []tg.DocumentAttributeClass{
+				&tg.DocumentAttributeVideo{SupportsStreaming: true},
+				&tg.DocumentAttributeFilename{FileName: fileName},
+			},
+		}
+	default:
+		if body == "" {
+			body = fileName
+		}
+		inputMedia = &tg.InputMediaUploadedDocument{
+			File:     uploadedFile,
+			MimeType: mimeType,
+			Attributes: []tg.DocumentAttributeClass{
+				&tg.DocumentAttributeFilename{FileName: fileName},
+			},
+		}
+	}
+
+	rnd, err := cli.RandInt64()
+	if err != nil {
+		rnd = time.Now().UnixNano()
+	}
+
+	req := &tg.MessagesSendMediaRequest{
+		Peer:     peer,
+		Media:    inputMedia,
+		Message:  caption,
+		RandomID: rnd,
+	}
+	if replyNum := parseTGMsgNum(replyToID); replyNum > 0 {
+		req.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: replyNum})
+	}
+
+	updates, err := cli.API().MessagesSendMedia(ctx, req)
+	if err != nil {
+		return storage.Message{}, err
+	}
+
+	msgNum := extractSentMsgID(updates)
+	msgID := fmt.Sprintf("%s:%d", chatID, msgNum)
+	if msgNum == 0 {
+		msgID = fmt.Sprintf("%s:local-%d", chatID, time.Now().UnixNano())
+	}
+
+	localCopy := filepath.Join(b.mediaDir, safeFilename("tg-"+msgID)+ext)
+	_ = os.WriteFile(localCopy, data, 0600)
+
+	msg := storage.Message{
+		ID:            msgID,
+		ChatID:        chatID,
+		Network:       "telegram",
+		SenderID:      "me",
+		SenderName:    "You",
+		Body:          body,
+		Timestamp:     time.Now().Unix(),
+		IsFromMe:      true,
+		MediaType:     mediaKind,
+		MediaMime:     mimeType,
+		MediaPath:     localCopy,
+		MediaFilename: fileName,
+		ReplyToID:     replyToID,
+	}
+	_, _ = b.db.InsertMessage(msg, nil, false)
+	if saved, err := b.db.GetMessageByID("telegram", msgID); err == nil && saved != nil {
+		return *saved, nil
+	}
+	return msg, nil
+}
+
+func (b *Bridge) SendReaction(chatID, msgID, emoji string) (*storage.Message, error) {
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil {
+		return nil, errors.New("telegram not connected")
+	}
+	peer, err := b.inputPeerForChat(chatID)
+	if err != nil {
+		return nil, err
+	}
+	msgNum := parseTGMsgNum(msgID)
+	if msgNum <= 0 {
+		return nil, errors.New("invalid telegram message id")
+	}
+
+	req := &tg.MessagesSendReactionRequest{
+		Peer:  peer,
+		MsgID: msgNum,
+	}
+	if strings.TrimSpace(emoji) != "" {
+		req.SetReaction([]tg.ReactionClass{&tg.ReactionEmoji{Emoticon: emoji}})
+	} else {
+		req.SetReaction([]tg.ReactionClass{})
+	}
+
+	ctx, cancel := context.WithTimeout(b.parentCtx, 15*time.Second)
+	defer cancel()
+	if _, err := cli.API().MessagesSendReaction(ctx, req); err != nil {
+		return nil, err
+	}
+	return b.db.SetReaction("telegram", msgID, "me", emoji)
+}
+
+func (b *Bridge) EditMessage(chatID, msgID, newText string) (*storage.Message, error) {
+	newText = strings.TrimSpace(newText)
+	if newText == "" {
+		return nil, errors.New("empty edit")
+	}
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil {
+		return nil, errors.New("telegram not connected")
+	}
+	peer, err := b.inputPeerForChat(chatID)
+	if err != nil {
+		return nil, err
+	}
+	msgNum := parseTGMsgNum(msgID)
+	if msgNum <= 0 {
+		return nil, errors.New("invalid telegram message id")
+	}
+
+	req := &tg.MessagesEditMessageRequest{
+		Peer: peer,
+		ID:   msgNum,
+	}
+	req.SetMessage(newText)
+
+	ctx, cancel := context.WithTimeout(b.parentCtx, 15*time.Second)
+	defer cancel()
+	if _, err := cli.API().MessagesEditMessage(ctx, req); err != nil {
+		return nil, err
+	}
+	return b.db.EditMessageBody("telegram", msgID, newText)
+}
+
+func (b *Bridge) DeleteMessage(chatID, msgID string) (*storage.Message, error) {
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil {
+		return nil, errors.New("telegram not connected")
+	}
+	rec, err := b.db.GetTGPeer(chatID)
+	if err != nil || rec == nil {
+		return nil, errors.New("unknown telegram peer")
+	}
+	msgNum := parseTGMsgNum(msgID)
+	if msgNum <= 0 {
+		return nil, errors.New("invalid telegram message id")
+	}
+
+	ctx, cancel := context.WithTimeout(b.parentCtx, 15*time.Second)
+	defer cancel()
+	if rec.PeerType == "channel" {
+		if _, err := cli.API().ChannelsDeleteMessages(ctx, &tg.ChannelsDeleteMessagesRequest{
+			Channel: &tg.InputChannel{ChannelID: rec.PeerID, AccessHash: rec.AccessHash},
+			ID:      []int{msgNum},
+		}); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := cli.API().MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{
+			Revoke: true,
+			ID:     []int{msgNum},
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return b.db.MarkMessageDeleted("telegram", msgID)
 }
 
 func (b *Bridge) handleNotifySettingsUpdate(u *tg.UpdateNotifySettings) {
@@ -814,8 +1220,7 @@ func parseTGNotifySettings(ns tg.PeerNotifySettings) (bool, int64) {
 		return true, -1
 	}
 	if until, ok := ns.GetMuteUntil(); ok && until > 0 {
-		now := time.Now().Unix()
-		if int64(until) > now {
+		if int64(until) > time.Now().Unix() {
 			return true, int64(until)
 		}
 	}
@@ -884,9 +1289,13 @@ func (b *Bridge) EnsureAvatar(chatID string) {
 		_ = b.db.SetAvatarPath(chatID, localPath)
 		return
 	}
+	if !b.db.ShouldCheckAvatar(chatID, tgAvatarNegativeCacheTTL) {
+		return
+	}
 
 	peerRec, err := b.db.GetTGPeer(chatID)
 	if err != nil || peerRec == nil || peerRec.PhotoID == 0 {
+		b.db.MarkAvatarChecked(chatID)
 		return
 	}
 
@@ -930,6 +1339,7 @@ func (b *Bridge) EnsureAvatar(chatID string) {
 	_, err = cli.Download(loc).Stream(ctx, &buf)
 	cancel()
 	if err != nil || buf.Len() == 0 {
+		b.db.MarkAvatarChecked(chatID)
 		return
 	}
 
@@ -943,7 +1353,7 @@ func (b *Bridge) EnsureAvatar(chatID string) {
 }
 
 func (b *Bridge) DownloadPendingMediaForChat(chatID string) {
-	items, err := b.db.GetPendingMediaForChat(chatID, 30)
+	items, err := b.db.GetPendingMediaForChat(chatID, 25)
 	if err != nil || len(items) == 0 {
 		return
 	}
@@ -1019,7 +1429,6 @@ func (b *Bridge) downloadMediaItem(item storage.PendingMedia) {
 	_, err := cli.Download(loc).Stream(ctx, &buf)
 	cancel()
 	if err != nil || buf.Len() == 0 {
-		log.Printf("telegram: media download %s failed: %v", item.ID, err)
 		return
 	}
 
@@ -1027,7 +1436,6 @@ func (b *Bridge) downloadMediaItem(item storage.PendingMedia) {
 	outBytes := rawBytes
 	ext := extForTGMedia(meta.MediaType, meta.MimeType, meta.Filename, meta.ThumbSize != "")
 
-	// Remux Telegram Ogg/Opus voice notes to native Apple .caf for inline AVAudioPlayer playback!
 	if meta.MediaType == "audio" && (strings.Contains(strings.ToLower(meta.MimeType), "ogg") || bytes.HasPrefix(rawBytes, []byte("OggS"))) {
 		if cafBytes, convErr := media.OggOpusToCAF(rawBytes); convErr == nil && len(cafBytes) > 0 {
 			outBytes = cafBytes
@@ -1048,6 +1456,22 @@ func (b *Bridge) downloadMediaItem(item storage.PendingMedia) {
 
 // MARK: - Helpers
 
+func parseTGMsgNum(msgID string) int {
+	if msgID == "" {
+		return 0
+	}
+	idx := strings.LastIndex(msgID, ":")
+	if idx < 0 || idx+1 >= len(msgID) {
+		return 0
+	}
+	n, _ := strconv.Atoi(msgID[idx+1:])
+	return n
+}
+
+func ParseMsgNum(msgID string) int {
+	return parseTGMsgNum(msgID)
+}
+
 func userChatID(id int64) string {
 	return "tg:u:" + strconv.FormatInt(id, 10)
 }
@@ -1060,10 +1484,7 @@ func channelChatID(id int64) string {
 	return "tg:ch:" + strconv.FormatInt(id, 10)
 }
 
-func (b *Bridge) storeUserPeerAndContact(u *tg.User) {
-	if u == nil {
-		return
-	}
+func (b *Bridge) prepareUserPeerAndContact(u *tg.User) storage.ContactBatchItem {
 	chatID := userChatID(u.ID)
 	var photoID int64
 	if p, ok := u.Photo.(*tg.UserProfilePhoto); ok && p != nil {
@@ -1086,10 +1507,12 @@ func (b *Bridge) storeUserPeerAndContact(u *tg.User) {
 	if u.Username != "" {
 		username = "@" + u.Username
 	}
-	_ = b.db.UpsertContact(chatID, "telegram", phone, fullName, username)
-	if fullName != "" {
-		_ = b.db.SetChatTitle(chatID, fullName)
-		_ = b.db.UpdateSenderNames(chatID, fullName)
+	return storage.ContactBatchItem{
+		JID:      chatID,
+		Network:  "telegram",
+		Phone:    phone,
+		FullName: fullName,
+		PushName: username,
 	}
 }
 
@@ -1190,7 +1613,6 @@ func resolvePeerMeta(
 			title = fmt.Sprintf("User %d", p.UserID)
 		}
 		return chatID, title, false
-
 	case *tg.PeerChat:
 		chatID = groupChatID(p.ChatID)
 		if c := chats[p.ChatID]; c != nil && strings.TrimSpace(c.Title) != "" {
@@ -1199,7 +1621,6 @@ func resolvePeerMeta(
 			title = fmt.Sprintf("Group %d", p.ChatID)
 		}
 		return chatID, title, true
-
 	case *tg.PeerChannel:
 		chatID = channelChatID(p.ChannelID)
 		if ch := channels[p.ChannelID]; ch != nil && strings.TrimSpace(ch.Title) != "" {
@@ -1283,7 +1704,6 @@ func extractTGMessageInfo(msg *tg.Message) extractedTGMsg {
 				if out.Body == "" {
 					out.Body = "Sticker"
 				}
-				// For animated Lottie (.tgs) or video (.webm) stickers, fetch the static preview thumbnail so AppKit displays it cleanly.
 				if strings.Contains(mimeLower, "tgsticker") || strings.Contains(mimeLower, "webm") || strings.HasSuffix(strings.ToLower(fileName), ".tgs") {
 					thumbSize = pickBestPhotoSizeType(doc.Thumbs)
 				}
@@ -1329,6 +1749,31 @@ func extractTGMessageInfo(msg *tg.Message) extractedTGMsg {
 	}
 
 	return out
+}
+
+func classifyTGOutgoing(ext, mimeType string, isVoice bool) string {
+	if isVoice {
+		return "audio"
+	}
+	m := strings.ToLower(mimeType)
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".webp":
+		return "image"
+	case ".mp4", ".mov", ".m4v":
+		return "video"
+	case ".m4a", ".mp3", ".ogg", ".opus", ".aac", ".wav", ".caf":
+		return "audio"
+	}
+	if strings.HasPrefix(m, "image/") {
+		return "image"
+	}
+	if strings.HasPrefix(m, "video/") {
+		return "video"
+	}
+	if strings.HasPrefix(m, "audio/") {
+		return "audio"
+	}
+	return "document"
 }
 
 func pickBestPhotoSizeType(sizes []tg.PhotoSizeClass) string {
@@ -1386,7 +1831,7 @@ func safeFilename(id string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func extForTGMedia(mediaType, mime, origName string, isThumb bool) string {
+func extForTGMedia(mediaType, mimeStr, origName string, isThumb bool) string {
 	if isThumb {
 		return ".webp"
 	}
@@ -1395,7 +1840,7 @@ func extForTGMedia(mediaType, mime, origName string, isThumb bool) string {
 			return ext
 		}
 	}
-	m := strings.ToLower(mime)
+	m := strings.ToLower(mimeStr)
 	switch mediaType {
 	case "image":
 		if strings.Contains(m, "png") {

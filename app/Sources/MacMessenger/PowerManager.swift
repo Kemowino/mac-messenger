@@ -1,12 +1,15 @@
 import AppKit
 import Network
 
+/// Hooks macOS sleep/wake and Wi-Fi transitions with 1.5s debouncing so rapid lid-open
+/// network flaps trigger one clean parallel reconnect instead of socket churn.
 final class PowerManager {
     private let onWillSleep: () -> Void
     private let onWakeOrReconnect: () -> Void
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "com.macmessenger.netmon", qos: .utility)
     private var wasUnsatisfied = false
+    private var pendingReconnect: DispatchWorkItem?
 
     init(onWillSleep: @escaping () -> Void, onWakeOrReconnect: @escaping () -> Void) {
         self.onWillSleep = onWillSleep
@@ -21,9 +24,7 @@ final class PowerManager {
             if path.status == .satisfied {
                 if self.wasUnsatisfied {
                     self.wasUnsatisfied = false
-                    DispatchQueue.main.async {
-                        self.onWakeOrReconnect()
-                    }
+                    self.scheduleDebouncedReconnect()
                 }
             } else {
                 self.wasUnsatisfied = true
@@ -35,13 +36,28 @@ final class PowerManager {
     deinit {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         pathMonitor.cancel()
+        pendingReconnect?.cancel()
+    }
+
+    private func scheduleDebouncedReconnect() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.pendingReconnect?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.onWakeOrReconnect()
+            }
+            self.pendingReconnect = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
+        }
     }
 
     @objc private func handleWillSleep(_ note: Notification) {
+        pendingReconnect?.cancel()
+        pendingReconnect = nil
         onWillSleep()
     }
 
     @objc private func handleDidWake(_ note: Notification) {
-        onWakeOrReconnect()
+        scheduleDebouncedReconnect()
     }
 }

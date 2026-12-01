@@ -2,6 +2,7 @@ package ipc
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"log"
 	"net"
@@ -9,12 +10,42 @@ import (
 	"sync"
 )
 
+var bufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 2048))
+	},
+}
+
+func encodeEventLine(evt Event) ([]byte, error) {
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(evt) // appends '\n' automatically
+	if err != nil {
+		bufPool.Put(buf)
+		return nil, err
+	}
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	if buf.Cap() <= 64*1024 {
+		bufPool.Put(buf)
+	}
+	return out, nil
+}
+
 type Request struct {
 	Cmd          string `json:"cmd"`
 	Network      string `json:"network,omitempty"`
 	ChatID       string `json:"chat_id,omitempty"`
 	MsgID        string `json:"msg_id,omitempty"`
 	Text         string `json:"text,omitempty"`
+	Query        string `json:"query,omitempty"`
+	FilePath     string `json:"file_path,omitempty"`
+	ReplyToID    string `json:"reply_to_id,omitempty"`
+	Emoji        string `json:"emoji,omitempty"`
+	IsVoice      bool   `json:"is_voice,omitempty"`
+	BeforeTS     int64  `json:"before_ts,omitempty"`
 	Limit        int    `json:"limit,omitempty"`
 	Archived     bool   `json:"archived,omitempty"`
 	Muted        bool   `json:"muted,omitempty"`
@@ -26,26 +57,28 @@ type Request struct {
 }
 
 type Event struct {
-	Type       string `json:"type"`
-	Network    string `json:"network,omitempty"`
-	Status     string `json:"status,omitempty"`
-	Code       string `json:"code,omitempty"`
-	Error      string `json:"error,omitempty"`
-	ChatID     string `json:"chat_id,omitempty"`
-	ChatName   string `json:"chat_name,omitempty"`
-	SenderName string `json:"sender_name,omitempty"`
-	Body       string `json:"body,omitempty"`
-	MsgID      string `json:"msg_id,omitempty"`
-	MediaPath  string `json:"media_path,omitempty"`
-	MediaType  string `json:"media_type,omitempty"`
-	AvatarPath string `json:"avatar_path,omitempty"`
-	APIID      int    `json:"api_id,omitempty"`
-	APIHash    string `json:"api_hash,omitempty"`
-	Chat       any    `json:"chat,omitempty"`
-	Chats      any    `json:"chats,omitempty"`
-	Contacts   any    `json:"contacts,omitempty"`
-	Messages   any    `json:"messages,omitempty"`
-	Message    any    `json:"message,omitempty"`
+	Type          string `json:"type"`
+	Network       string `json:"network,omitempty"`
+	Status        string `json:"status,omitempty"`
+	Code          string `json:"code,omitempty"`
+	Error         string `json:"error,omitempty"`
+	ChatID        string `json:"chat_id,omitempty"`
+	ChatName      string `json:"chat_name,omitempty"`
+	SenderName    string `json:"sender_name,omitempty"`
+	Body          string `json:"body,omitempty"`
+	MsgID         string `json:"msg_id,omitempty"`
+	MediaPath     string `json:"media_path,omitempty"`
+	MediaType     string `json:"media_type,omitempty"`
+	AvatarPath    string `json:"avatar_path,omitempty"`
+	APIID         int    `json:"api_id,omitempty"`
+	APIHash       string `json:"api_hash,omitempty"`
+	HasMore       bool   `json:"has_more,omitempty"`
+	Chat          any    `json:"chat,omitempty"`
+	Chats         any    `json:"chats,omitempty"`
+	Contacts      any    `json:"contacts,omitempty"`
+	Messages      any    `json:"messages,omitempty"`
+	Message       any    `json:"message,omitempty"`
+	SearchResults any    `json:"search_results,omitempty"`
 }
 
 type Handler func(conn *ClientConn, req Request)
@@ -83,11 +116,10 @@ func (c *ClientConn) IsViewingChat(chatID string) bool {
 }
 
 func (c *ClientConn) Send(evt Event) error {
-	data, err := json.Marshal(evt)
+	data, err := encodeEventLine(evt)
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_, err = c.conn.Write(data)
@@ -164,20 +196,16 @@ func (s *Server) readLoop(client *ClientConn) {
 	}
 }
 
-// Broadcast sends an event to ALL connected clients (reserved for urgent wake events like notify or QR).
 func (s *Server) Broadcast(evt Event) {
 	s.broadcastFiltered(evt, nil)
 }
 
-// BroadcastToVisible sends UI-rendering events ONLY to clients whose window is currently visible,
-// allowing hidden macOS AppKit clients to stay deeply frozen in App Nap with 0 wakeups.
 func (s *Server) BroadcastToVisible(evt Event) {
 	s.broadcastFiltered(evt, func(c *ClientConn) bool {
 		return c.IsUIVisible()
 	})
 }
 
-// BroadcastToChat sends message/media updates ONLY to visible clients currently viewing chatID.
 func (s *Server) BroadcastToChat(chatID string, evt Event) {
 	s.broadcastFiltered(evt, func(c *ClientConn) bool {
 		return c.IsViewingChat(chatID)
@@ -198,11 +226,10 @@ func (s *Server) broadcastFiltered(evt Event, filter func(*ClientConn) bool) {
 		return
 	}
 
-	data, err := json.Marshal(evt)
+	data, err := encodeEventLine(evt)
 	if err != nil {
 		return
 	}
-	data = append(data, '\n')
 
 	for _, c := range targets {
 		c.mu.Lock()

@@ -1,9 +1,14 @@
-# MacMessenger (v0.4.0 — Phase 1 Efficiency: App Nap + Delta IPC + Mute Filtering)
+# MacMessenger (v1.0.0 — Full Efficiency + Daily-Driver Release)
 
-Native Intel macOS (`x86_64`) unified WhatsApp + Telegram messenger engineered for minimal battery impact.
+Ultra-efficient native Intel macOS (`x86_64`) unified WhatsApp + Telegram messenger.
 
-## What's New in v0.4.0 (Phase 1)
-- **Energy Telemetry Runner (`scripts/measure-energy.sh`):** Bundled inside `MacMessenger.app/Contents/Resources/measure-energy.sh` (plus one-click copy from the **MacMessenger** menu bar) to measure CPU %, Idle Wakeups (`IDLEW`), Package Idle Exits, GPU usage, and RSS before & after each phase.
-- **True App Nap UI Hibernation:** Closing (`Cmd+W`), hiding (`Cmd+H`), or minimizing the window notifies `chatd` (`set_ui_state`) to pause all UI event streams so macOS keeps the AppKit process frozen in App Nap at ~0 wakeups/s.
-- **Delta-Only IPC Protocol:** Eliminates 400-chat full-list SQLite scans and JSON broadcast storms on every message. Incoming messages, sends, reads, archives, and mutes emit a single `chat_updated` row delta only to visible UI windows.
-- **Mute Filtering (WhatsApp + Telegram):** Syncs muted chats from WhatsApp AppState/HistorySync and Telegram `PeerNotifySettings`, adds an in-app **Mute / Unmute** toggle, and suppresses notifications, UI wakeups, and background media downloads for muted groups and channels.
+## Complete Feature & Optimization Summary (Phases 1–4)
+- **Phase 1 (App Nap & Delta IPC):** True App Nap hibernation on `Cmd+W`/`Cmd+H`, single-row `chat_updated` deltas, mute sync & filtering, and bundled `measure-energy.sh` telemetry.
+- **Phase 2 (Daemon Hardening):** `GOMAXPROCS(2)`, `GOGC=200` + `64 MiB` soft limit + post-sync `FreeOSMemory()`, transactional SQLite batch sync (`UpsertContactsBatch`, `InsertMessagesBatch`), 7-day negative avatar caching + 2-worker pool, pooled IPC JSON buffers, and debounced MacBook wake reconnects.
+- **Phase 3 (Zero-Stutter UI & Search):** Pooled reusable `NSTableCellView` subclasses (`ChatRowCell`, `ContactRowCell`, `MessageRowCell`), targeted row inserts/updates, off-main-thread `ImageIO` thumbnail decoding, scroll-up infinite history pagination, and SQLite **FTS5** instant full-text message search.
+- **Phase 4 (Daily-Driver Messaging):**
+  - Two-way read receipt sync to WhatsApp (`MarkRead`) and Telegram (`MessagesReadHistory` / `ChannelsReadHistory`).
+  - Send photos, videos, and files via attachment picker (`📎`), drag-and-drop onto any conversation, or `Cmd+V` clipboard image paste.
+  - Native macOS Voice Note recorder (`🎤`) via `AVAudioRecorder` (AAC/M4A).
+  - Quote-replies, emoji reactions (`👍 ❤️ 😂 😮 😢 🙏 🔥`), message editing, and message deletion via right-click context menu.
+  - Inline Quick-Reply directly from macOS Notification Center banners + `Cmd+K` Quick Chat Switcher.

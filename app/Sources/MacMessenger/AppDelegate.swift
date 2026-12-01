@@ -2,6 +2,9 @@ import AppKit
 import UserNotifications
 
 final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNUserNotificationCenterDelegate {
+    private static let msgCategoryID = "MACMESSENGER_MSG"
+    private static let replyActionID = "MACMESSENGER_QUICK_REPLY"
+
     private let ipc = IPCClient()
     private var mainWindowController: MainWindowController?
     private var powerManager: PowerManager?
@@ -74,6 +77,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         notificationsAvailable = true
         let center = UNUserNotificationCenter.current()
         center.delegate = self
+
+        let replyAction = UNTextInputNotificationAction(
+            identifier: Self.replyActionID,
+            title: "Reply",
+            options: [],
+            textInputButtonTitle: "Send",
+            textInputPlaceholder: "Write a reply..."
+        )
+        let category = UNNotificationCategory(
+            identifier: Self.msgCategoryID,
+            actions: [replyAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([category])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
@@ -83,6 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu(title: "MacMessenger")
+        appMenu.addItem(withTitle: "Quick Switch Chat...", action: #selector(openQuickSwitcher), keyEquivalent: "k")
         appMenu.addItem(withTitle: "Connect Telegram...", action: #selector(connectTelegram), keyEquivalent: "t")
         appMenu.addItem(withTitle: "Sync All (WhatsApp + Telegram)", action: #selector(syncAllNow), keyEquivalent: "s")
         appMenu.addItem(withTitle: "Force Reconnect", action: #selector(forceReconnect), keyEquivalent: "r")
@@ -112,11 +131,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         editMenu.addItem(NSMenuItem.separator())
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Paste", action: #selector(smartPaste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
 
         NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func openQuickSwitcher() {
+        mainWindowController?.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        mainWindowController?.openQuickSwitcher()
+    }
+
+    @objc private func smartPaste(_ sender: Any?) {
+        if mainWindowController?.handleClipboardPasteIfImage() == true {
+            return
+        }
+        NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: sender)
     }
 
     @objc private func connectTelegram() {
@@ -130,7 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
     @objc private func copyBenchmarkCommand() {
         let scriptPath = Bundle.main.resourceURL?.appendingPathComponent("measure-energy.sh").path
             ?? "/Applications/MacMessenger.app/Contents/Resources/measure-energy.sh"
-        let cmd = "sudo \"\(scriptPath)\" 30 phase1"
+        let cmd = "sudo \"\(scriptPath)\" 30 v1"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
         showAlert(
@@ -142,7 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
     @objc private func installLaunchAgent() {
         do {
             try LaunchAgentManager.install()
-            showAlert(title: "Background Daemon Enabled", message: "chatd is now registered as a low-power LaunchAgent. You will receive instant WhatsApp and Telegram notifications even when MacMessenger is quit.")
+            showAlert(title: "Background Daemon Enabled", message: "chatd is now registered as a low-power LaunchAgent (GOMEMLIMIT=64MiB, GOGC=200, GOMAXPROCS=2).")
         } catch {
             showAlert(title: "Could Not Enable Daemon", message: error.localizedDescription)
         }
@@ -208,7 +240,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
     func ipcDidReceive(event: IPCEvent) {
         switch event.type {
         case "notify":
-            // Ultra-lightweight wake path: post native banner without touching any AppKit views.
             if let chatID = event.chatID, let body = event.body {
                 postNativeNotification(
                     id: event.msgID ?? UUID().uuidString,
@@ -252,13 +283,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
             if let contacts = event.contacts {
                 mainWindowController?.updateContacts(contacts)
             }
+        case "search_results":
+            mainWindowController?.updateSearchResults(event.searchResults ?? [])
         case "messages":
             if let chatID = event.chatID, let msgs = event.messages {
-                mainWindowController?.updateMessages(for: chatID, items: msgs)
+                mainWindowController?.updateMessages(for: chatID, items: msgs, hasMore: event.hasMore ?? false)
+            }
+        case "older_messages":
+            if let chatID = event.chatID, let msgs = event.messages {
+                mainWindowController?.prependOlderMessages(for: chatID, items: msgs, hasMore: event.hasMore ?? false)
             }
         case "new_message":
             if let msg = event.message {
                 mainWindowController?.appendMessage(msg)
+            }
+        case "message_updated":
+            if let msg = event.message {
+                mainWindowController?.updateSingleMessage(msg)
             }
         case "media_ready":
             if let chatID = event.chatID, let msgID = event.msgID, let path = event.mediaPath {
@@ -284,6 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         content.subtitle = network == "telegram" ? "Telegram" : "WhatsApp"
         content.body = body
         content.sound = .default
+        content.categoryIdentifier = Self.msgCategoryID
         content.userInfo = ["chat_id": chatID]
 
         let req = UNNotificationRequest(identifier: "\(network)-\(id)", content: content, trigger: nil)
@@ -303,7 +345,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        if let chatID = response.notification.request.content.userInfo["chat_id"] as? String {
+        let chatID = response.notification.request.content.userInfo["chat_id"] as? String
+
+        // Inline Quick-Reply from Notification Center without waking or opening the UI window!
+        if response.actionIdentifier == Self.replyActionID,
+           let textResp = response as? UNTextInputNotificationResponse,
+           let chatID = chatID {
+            let replyText = textResp.userText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !replyText.isEmpty {
+                ipc.send(IPCRequest(cmd: "send_message", chatID: chatID, text: replyText))
+                ipc.send(IPCRequest(cmd: "mark_read", chatID: chatID))
+            }
+            completionHandler()
+            return
+        }
+
+        if let chatID = chatID {
             mainWindowController?.showWindow(nil)
             NSApp.activate(ignoringOtherApps: true)
             reportUIState(visible: true, activeChatID: chatID, force: true)

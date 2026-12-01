@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -30,10 +32,13 @@ import (
 	"macmessenger/daemon/internal/storage"
 )
 
+const avatarNegativeCacheTTL = 7 * 24 * 3600 // 7 days
+
 type Callbacks struct {
 	OnStatus          func(status string)
 	OnQR              func(code string)
 	OnNewMessage      func(msg storage.Message, chatTitle string, muted bool)
+	OnMessageUpdated  func(msg storage.Message)
 	OnChatDelta       func(chatID string)
 	OnChatsUpdated    func()
 	OnContactsUpdated func()
@@ -92,8 +97,8 @@ func NewBridge(ctx context.Context, dataDir string, db *storage.Store, cb Callba
 		httpClient:     &http.Client{Timeout: 20 * time.Second},
 		cb:             cb,
 		status:         "starting",
-		dlSem:          make(chan struct{}, 3),
-		avatarSem:      make(chan struct{}, 3),
+		dlSem:          make(chan struct{}, 2),
+		avatarSem:      make(chan struct{}, 2),
 		avatarInFlight: make(map[string]bool),
 		mediaInFlight:  make(map[string]bool),
 	}
@@ -259,8 +264,6 @@ func (b *Bridge) Logout() error {
 	return nil
 }
 
-// SyncAll pulls AppState (contacts + archived chats), joined group subjects,
-// refreshes all stored chat titles via LID/phone contact resolution, and fetches missing avatars.
 func (b *Bridge) SyncAll(fullAppState bool) {
 	b.mu.RLock()
 	cli := b.client
@@ -269,7 +272,6 @@ func (b *Bridge) SyncAll(fullAppState bool) {
 		return
 	}
 
-	// 1. Fetch WhatsApp AppState patches (this populates contacts + archived states).
 	patches := []appstate.WAPatchName{
 		appstate.WAPatchCriticalUnblockLow,
 		appstate.WAPatchRegular,
@@ -284,10 +286,8 @@ func (b *Bridge) SyncAll(fullAppState bool) {
 		cancel()
 	}
 
-	// 2. Sync whatsmeow's internal contact store into our unified contacts table & backfill chat names.
 	b.syncContactsFromStore()
 
-	// 3. Sync joined groups so every group has its real subject immediately.
 	ctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
 	groups, err := cli.GetJoinedGroups(ctx)
 	cancel()
@@ -310,7 +310,6 @@ func (b *Bridge) SyncAll(fullAppState bool) {
 		}
 	}
 
-	// 4. Re-resolve titles for all chats currently in DB and queue avatar fetches.
 	b.refreshAllChatTitlesAndAvatars()
 
 	if b.cb.OnContactsUpdated != nil {
@@ -319,6 +318,9 @@ func (b *Bridge) SyncAll(fullAppState bool) {
 	if b.cb.OnChatsUpdated != nil {
 		b.cb.OnChatsUpdated()
 	}
+
+	// Release post-sync burst heap pages back to macOS.
+	debug.FreeOSMemory()
 }
 
 func (b *Bridge) syncContactsFromStore() {
@@ -337,6 +339,7 @@ func (b *Bridge) syncContactsFromStore() {
 		return
 	}
 
+	batch := make([]storage.ContactBatchItem, 0, len(contacts))
 	for jid, info := range contacts {
 		if jid.Server == types.BroadcastServer {
 			continue
@@ -348,18 +351,16 @@ func (b *Bridge) syncContactsFromStore() {
 		if canonJID.Server == types.DefaultUserServer && canonJID.User != "" {
 			phone = "+" + canonJID.User
 		}
-
-		_ = b.db.UpsertContact(canonJID.String(), "whatsapp", phone, fullName, pushName)
-		if fullName != "" {
-			_ = b.db.SetChatTitle(canonJID.String(), fullName)
-			_ = b.db.SetChatTitle(jid.String(), fullName)
-			_ = b.db.UpdateSenderNames(canonJID.String(), fullName)
-			_ = b.db.UpdateSenderNames(jid.String(), fullName)
-		} else if pushName != "" {
-			_ = b.db.UpdateSenderNames(canonJID.String(), pushName)
-			_ = b.db.UpdateSenderNames(jid.String(), pushName)
-		}
+		batch = append(batch, storage.ContactBatchItem{
+			JID:      canonJID.String(),
+			RawJID:   jid.String(),
+			Network:  "whatsapp",
+			Phone:    phone,
+			FullName: fullName,
+			PushName: pushName,
+		})
 	}
+	_ = b.db.UpsertContactsBatch(batch)
 }
 
 func (b *Bridge) refreshAllChatTitlesAndAvatars() {
@@ -376,7 +377,9 @@ func (b *Bridge) refreshAllChatTitlesAndAvatars() {
 		if title != "" && title != id && !strings.HasPrefix(title, "+") && !strings.Contains(title, "@") {
 			_ = b.db.SetChatTitle(id, title)
 		}
-		go b.EnsureAvatar(id)
+		if b.db.ShouldCheckAvatar(id, avatarNegativeCacheTTL) {
+			go b.EnsureAvatar(id)
+		}
 	}
 }
 
@@ -385,11 +388,14 @@ func (b *Bridge) EnsureAvatar(jidStr string) {
 		return
 	}
 
-	// Check local cache first so we don't hit WhatsApp servers repeatedly.
 	safe := safeFilename(jidStr) + ".jpg"
 	localPath := filepath.Join(b.avatarDir, safe)
 	if info, err := os.Stat(localPath); err == nil && info.Size() > 0 {
 		_ = b.db.SetAvatarPath(jidStr, localPath)
+		return
+	}
+
+	if !b.db.ShouldCheckAvatar(jidStr, avatarNegativeCacheTTL) {
 		return
 	}
 
@@ -425,6 +431,8 @@ func (b *Bridge) EnsureAvatar(jidStr string) {
 	pic, err := cli.GetProfilePictureInfo(ctx, jid, &whatsmeow.GetProfilePictureParams{Preview: true})
 	cancel()
 	if err != nil || pic == nil || pic.URL == "" {
+		// Negative cache: skip re-checking hidden/missing avatars for 7 days.
+		b.db.MarkAvatarChecked(jidStr)
 		return
 	}
 
@@ -438,6 +446,7 @@ func (b *Bridge) EnsureAvatar(jidStr string) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		b.db.MarkAvatarChecked(jidStr)
 		return
 	}
 
@@ -455,7 +464,7 @@ func (b *Bridge) EnsureAvatar(jidStr string) {
 }
 
 func (b *Bridge) DownloadPendingMediaForChat(chatID string) {
-	items, err := b.db.GetPendingMediaForChat(chatID, 35)
+	items, err := b.db.GetPendingMediaForChat(chatID, 25)
 	if err != nil || len(items) == 0 {
 		return
 	}
@@ -500,7 +509,6 @@ func (b *Bridge) downloadMediaItem(item storage.PendingMedia) {
 
 	var waMsg waE2E.Message
 	if err := proto.Unmarshal(item.Proto, &waMsg); err != nil {
-		log.Printf("whatsapp: unmarshal media proto %s: %v", item.ID, err)
 		return
 	}
 
@@ -508,27 +516,21 @@ func (b *Bridge) downloadMediaItem(item storage.PendingMedia) {
 	rawBytes, err := cli.DownloadAny(ctx, &waMsg)
 	cancel()
 	if err != nil || len(rawBytes) == 0 {
-		log.Printf("whatsapp: media download %s (%s) failed: %v", item.ID, item.MediaType, err)
 		return
 	}
 
 	ext := extForMedia(item.MediaType, item.MediaMime, item.Filename)
 	outBytes := rawBytes
 
-	// Remux WhatsApp Ogg/Opus voice notes to native Apple .caf so AVAudioPlayer plays them directly!
 	if item.MediaType == "audio" && (strings.Contains(strings.ToLower(item.MediaMime), "ogg") || strings.HasPrefix(string(rawBytes), "OggS")) {
 		if cafBytes, convErr := media.OggOpusToCAF(rawBytes); convErr == nil && len(cafBytes) > 0 {
 			outBytes = cafBytes
 			ext = ".caf"
-		} else if convErr != nil {
-			log.Printf("whatsapp: ogg2caf fallback for %s: %v", item.ID, convErr)
 		}
 	}
 
-	fileName := safeFilename(item.ID) + ext
-	destPath := filepath.Join(b.mediaDir, fileName)
+	destPath := filepath.Join(b.mediaDir, safeFilename(item.ID)+ext)
 	if err := os.WriteFile(destPath, outBytes, 0600); err != nil {
-		log.Printf("whatsapp: write media %s: %v", destPath, err)
 		return
 	}
 
@@ -538,7 +540,67 @@ func (b *Bridge) downloadMediaItem(item storage.PendingMedia) {
 	}
 }
 
-func (b *Bridge) SendText(chatID, text string) (storage.Message, error) {
+// MarkRead sends two-way read receipts to WhatsApp so phone badges clear immediately.
+func (b *Bridge) MarkRead(chatID string) {
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return
+	}
+	chatJID, err := types.ParseJID(chatID)
+	if err != nil {
+		return
+	}
+	recent, err := b.db.GetRecentIncomingMessages(chatID, 15)
+	if err != nil || len(recent) == 0 {
+		return
+	}
+
+	// Group message IDs by sender (important for group chats).
+	bySender := make(map[string][]types.MessageID)
+	for _, m := range recent {
+		if m.ID == "" || strings.HasPrefix(m.ID, "local-") {
+			continue
+		}
+		bySender[m.SenderID] = append(bySender[m.SenderID], types.MessageID(m.ID))
+	}
+
+	now := time.Now()
+	for senderStr, ids := range bySender {
+		senderJID := types.EmptyJID
+		if chatJID.Server == types.GroupServer {
+			if parsed, err := types.ParseJID(senderStr); err == nil {
+				senderJID = parsed
+			}
+		}
+		ctx, cancel := context.WithTimeout(b.ctx, 8*time.Second)
+		_ = cli.MarkRead(ctx, ids, now, chatJID, senderJID)
+		cancel()
+	}
+}
+
+func (b *Bridge) buildReplyContext(chatID, replyToID string) (*waE2E.ContextInfo, string, string) {
+	if strings.TrimSpace(replyToID) == "" {
+		return nil, "", ""
+	}
+	quoted, err := b.db.GetMessageByID("whatsapp", replyToID)
+	if err != nil || quoted == nil {
+		return nil, "", ""
+	}
+	ci := &waE2E.ContextInfo{
+		StanzaID: proto.String(quoted.ID),
+		QuotedMessage: &waE2E.Message{
+			Conversation: proto.String(quoted.Body),
+		},
+	}
+	if quoted.SenderID != "" && quoted.SenderID != "me" {
+		ci.Participant = proto.String(quoted.SenderID)
+	}
+	return ci, quoted.SenderName, quoted.Body
+}
+
+func (b *Bridge) SendText(chatID, text, replyToID string) (storage.Message, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return storage.Message{}, fmt.Errorf("empty message")
@@ -555,11 +617,24 @@ func (b *Bridge) SendText(chatID, text string) (storage.Message, error) {
 		return storage.Message{}, fmt.Errorf("invalid chat id: %w", err)
 	}
 
+	var payload *waE2E.Message
+	ci, replySender, replyBody := b.buildReplyContext(chatID, replyToID)
+	if ci != nil {
+		payload = &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String(text),
+				ContextInfo: ci,
+			},
+		}
+	} else {
+		payload = &waE2E.Message{
+			Conversation: proto.String(text),
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
 	defer cancel()
-	resp, err := cli.SendMessage(ctx, jid, &waE2E.Message{
-		Conversation: proto.String(text),
-	})
+	resp, err := cli.SendMessage(ctx, jid, payload)
 	if err != nil {
 		return storage.Message{}, err
 	}
@@ -574,17 +649,261 @@ func (b *Bridge) SendText(chatID, text string) (storage.Message, error) {
 	}
 
 	msg := storage.Message{
-		ID:         msgID,
-		ChatID:     b.canonicalJID(jid).String(),
-		Network:    "whatsapp",
-		SenderID:   "me",
-		SenderName: "You",
-		Body:       text,
-		Timestamp:  ts,
-		IsFromMe:   true,
+		ID:            msgID,
+		ChatID:        b.canonicalJID(jid).String(),
+		Network:       "whatsapp",
+		SenderID:      "me",
+		SenderName:    "You",
+		Body:          text,
+		Timestamp:     ts,
+		IsFromMe:      true,
+		ReplyToID:     replyToID,
+		ReplyToSender: replySender,
+		ReplyToBody:   replyBody,
 	}
 	_, _ = b.db.InsertMessage(msg, nil, false)
 	return msg, nil
+}
+
+func (b *Bridge) SendMedia(chatID, filePath, caption, replyToID string, isVoice bool) (storage.Message, error) {
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return storage.Message{}, fmt.Errorf("whatsapp not connected")
+	}
+	jid, err := types.ParseJID(chatID)
+	if err != nil {
+		return storage.Message{}, fmt.Errorf("invalid chat id: %w", err)
+	}
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return storage.Message{}, err
+	}
+	if len(data) == 0 {
+		return storage.Message{}, fmt.Errorf("empty file")
+	}
+
+	fileName := filepath.Base(filePath)
+	ext := strings.ToLower(filepath.Ext(fileName))
+	mimeType := mime.TypeByExtension(ext)
+	if mimeType == "" {
+		mimeType = http.DetectContentType(data)
+	}
+	caption = strings.TrimSpace(caption)
+
+	mediaKind := classifyOutgoingMedia(ext, mimeType, isVoice)
+	ci, replySender, replyBody := b.buildReplyContext(chatID, replyToID)
+
+	var uploadType whatsmeow.MediaType
+	switch mediaKind {
+	case "image":
+		uploadType = whatsmeow.MediaImage
+	case "video":
+		uploadType = whatsmeow.MediaVideo
+	case "audio":
+		uploadType = whatsmeow.MediaAudio
+	default:
+		uploadType = whatsmeow.MediaDocument
+	}
+
+	ctx, cancel := context.WithTimeout(b.ctx, 60*time.Second)
+	defer cancel()
+	up, err := cli.Upload(ctx, data, uploadType)
+	if err != nil {
+		return storage.Message{}, fmt.Errorf("whatsapp upload failed: %w", err)
+	}
+
+	var waMsg *waE2E.Message
+	body := caption
+	switch mediaKind {
+	case "image":
+		if body == "" {
+			body = "Photo"
+		}
+		waMsg = &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				Caption:       proto.String(caption),
+				Mimetype:      proto.String(mimeType),
+				URL:           proto.String(up.URL),
+				DirectPath:    proto.String(up.DirectPath),
+				MediaKey:      up.MediaKey,
+				FileEncSHA256: up.FileEncSHA256,
+				FileSHA256:    up.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(data))),
+				ContextInfo:   ci,
+			},
+		}
+	case "video":
+		if body == "" {
+			body = "Video"
+		}
+		waMsg = &waE2E.Message{
+			VideoMessage: &waE2E.VideoMessage{
+				Caption:       proto.String(caption),
+				Mimetype:      proto.String(mimeType),
+				URL:           proto.String(up.URL),
+				DirectPath:    proto.String(up.DirectPath),
+				MediaKey:      up.MediaKey,
+				FileEncSHA256: up.FileEncSHA256,
+				FileSHA256:    up.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(data))),
+				ContextInfo:   ci,
+			},
+		}
+	case "audio":
+		if isVoice {
+			body = "Voice Note"
+		} else {
+			body = "Audio"
+		}
+		waMsg = &waE2E.Message{
+			AudioMessage: &waE2E.AudioMessage{
+				Mimetype:      proto.String(mimeType),
+				PTT:           proto.Bool(isVoice),
+				URL:           proto.String(up.URL),
+				DirectPath:    proto.String(up.DirectPath),
+				MediaKey:      up.MediaKey,
+				FileEncSHA256: up.FileEncSHA256,
+				FileSHA256:    up.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(data))),
+				ContextInfo:   ci,
+			},
+		}
+	default:
+		if body == "" {
+			body = fileName
+		}
+		waMsg = &waE2E.Message{
+			DocumentMessage: &waE2E.DocumentMessage{
+				Title:         proto.String(fileName),
+				FileName:      proto.String(fileName),
+				Caption:       proto.String(caption),
+				Mimetype:      proto.String(mimeType),
+				URL:           proto.String(up.URL),
+				DirectPath:    proto.String(up.DirectPath),
+				MediaKey:      up.MediaKey,
+				FileEncSHA256: up.FileEncSHA256,
+				FileSHA256:    up.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(data))),
+				ContextInfo:   ci,
+			},
+		}
+	}
+
+	resp, err := cli.SendMessage(ctx, jid, waMsg)
+	if err != nil {
+		return storage.Message{}, err
+	}
+
+	ts := resp.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	msgID := string(resp.ID)
+	if msgID == "" {
+		msgID = fmt.Sprintf("local-%d", time.Now().UnixNano())
+	}
+
+	// Copy sent media into our local cache so it renders immediately without re-downloading.
+	localCopy := filepath.Join(b.mediaDir, safeFilename(msgID)+ext)
+	_ = os.WriteFile(localCopy, data, 0600)
+
+	msg := storage.Message{
+		ID:            msgID,
+		ChatID:        b.canonicalJID(jid).String(),
+		Network:       "whatsapp",
+		SenderID:      "me",
+		SenderName:    "You",
+		Body:          body,
+		Timestamp:     ts,
+		IsFromMe:      true,
+		MediaType:     mediaKind,
+		MediaMime:     mimeType,
+		MediaPath:     localCopy,
+		MediaFilename: fileName,
+		ReplyToID:     replyToID,
+		ReplyToSender: replySender,
+		ReplyToBody:   replyBody,
+	}
+	_, _ = b.db.InsertMessage(msg, nil, false)
+	return msg, nil
+}
+
+func (b *Bridge) SendReaction(chatID, msgID, emoji string) (*storage.Message, error) {
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return nil, fmt.Errorf("whatsapp not connected")
+	}
+	chatJID, err := types.ParseJID(chatID)
+	if err != nil {
+		return nil, err
+	}
+	target, _ := b.db.GetMessageByID("whatsapp", msgID)
+	senderJID := types.EmptyJID
+	if target != nil && !target.IsFromMe && target.SenderID != "" && target.SenderID != "me" {
+		if parsed, err := types.ParseJID(target.SenderID); err == nil {
+			senderJID = parsed
+		}
+	}
+
+	reactMsg := cli.BuildReaction(chatJID, senderJID, types.MessageID(msgID), emoji)
+	ctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
+	defer cancel()
+	if _, err := cli.SendMessage(ctx, chatJID, reactMsg); err != nil {
+		return nil, err
+	}
+	return b.db.SetReaction("whatsapp", msgID, "me", emoji)
+}
+
+func (b *Bridge) EditMessage(chatID, msgID, newText string) (*storage.Message, error) {
+	newText = strings.TrimSpace(newText)
+	if newText == "" {
+		return nil, fmt.Errorf("empty edit")
+	}
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return nil, fmt.Errorf("whatsapp not connected")
+	}
+	chatJID, err := types.ParseJID(chatID)
+	if err != nil {
+		return nil, err
+	}
+
+	editPayload := cli.BuildEdit(chatJID, types.MessageID(msgID), &waE2E.Message{
+		Conversation: proto.String(newText),
+	})
+	ctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
+	defer cancel()
+	if _, err := cli.SendMessage(ctx, chatJID, editPayload); err != nil {
+		return nil, err
+	}
+	return b.db.EditMessageBody("whatsapp", msgID, newText)
+}
+
+func (b *Bridge) DeleteMessage(chatID, msgID string) (*storage.Message, error) {
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return nil, fmt.Errorf("whatsapp not connected")
+	}
+	chatJID, err := types.ParseJID(chatID)
+	if err != nil {
+		return nil, err
+	}
+
+	revokePayload := cli.BuildRevoke(chatJID, types.EmptyJID, types.MessageID(msgID))
+	ctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
+	defer cancel()
+	if _, err := cli.SendMessage(ctx, chatJID, revokePayload); err != nil {
+		return nil, err
+	}
+	return b.db.MarkMessageDeleted("whatsapp", msgID)
 }
 
 func (b *Bridge) Disconnect() {
@@ -641,6 +960,7 @@ func (b *Bridge) handleEvent(raw any) {
 				if b.cb.OnChatsUpdated != nil {
 					b.cb.OnChatsUpdated()
 				}
+				debug.FreeOSMemory()
 			}()
 		}
 
@@ -675,11 +995,8 @@ func (b *Bridge) handleContactEvent(evt *events.Contact) {
 		_ = b.db.UpdateSenderNames(canonJID.String(), fullName)
 		_ = b.db.UpdateSenderNames(evt.JID.String(), fullName)
 	}
-	if b.cb.OnContactsUpdated != nil {
-		b.cb.OnContactsUpdated()
-	}
-	if b.cb.OnChatsUpdated != nil {
-		b.cb.OnChatsUpdated()
+	if b.cb.OnChatDelta != nil {
+		b.cb.OnChatDelta(canonJID.String())
 	}
 }
 
@@ -693,7 +1010,6 @@ func (b *Bridge) handlePushNameEvent(evt *events.PushName) {
 		phone = "+" + canonJID.User
 	}
 	_ = b.db.UpsertContact(canonJID.String(), "whatsapp", phone, "", evt.NewPushName)
-	// Only overwrite chat title if it does not already have a saved full contact name.
 	resolved := b.resolveChatTitle(canonJID, evt.NewPushName)
 	if resolved != "" {
 		_ = b.db.SetChatTitle(canonJID.String(), resolved)
@@ -709,8 +1025,6 @@ func (b *Bridge) handleArchiveEvent(evt *events.Archive) {
 	}
 	archived := evt.Action.GetArchived()
 	canonJID := b.canonicalJID(evt.JID)
-
-	// Ensure archived chat exists in chats table even if no messages were synced yet
 	title := b.resolveChatTitle(canonJID, "")
 	_ = b.db.UpsertChat(storage.Chat{
 		ID:         canonJID.String(),
@@ -721,7 +1035,6 @@ func (b *Bridge) handleArchiveEvent(evt *events.Archive) {
 	})
 	_ = b.db.SetChatArchived(canonJID.String(), archived)
 	_ = b.db.SetChatArchived(evt.JID.String(), archived)
-
 	if b.cb.OnChatDelta != nil {
 		b.cb.OnChatDelta(canonJID.String())
 	}
@@ -734,7 +1047,6 @@ func (b *Bridge) handleMuteEvent(evt *events.Mute) {
 	muted := evt.Action.GetMuted()
 	muteEnd := evt.Action.GetMuteEndTimestamp()
 	if muteEnd > 1_000_000_000_000 {
-		// WhatsApp sometimes stores muteEndTimestamp in milliseconds.
 		muteEnd /= 1000
 	}
 	canonJID := b.canonicalJID(evt.JID)
@@ -756,6 +1068,48 @@ func (b *Bridge) handleMessage(evt *events.Message) {
 	}
 
 	unwrapped := unwrapMessage(evt.Message)
+
+	// 1. Handle incoming ReactionMessage
+	if rm := unwrapped.GetReactionMessage(); rm != nil && rm.GetKey() != nil {
+		targetID := rm.GetKey().GetID()
+		senderKey := b.canonicalJID(evt.Info.Sender).String()
+		if evt.Info.IsFromMe {
+			senderKey = "me"
+		}
+		if updated, err := b.db.SetReaction("whatsapp", targetID, senderKey, rm.GetText()); err == nil && updated != nil {
+			if b.cb.OnMessageUpdated != nil {
+				b.cb.OnMessageUpdated(*updated)
+			}
+		}
+		return
+	}
+
+	// 2. Handle incoming ProtocolMessage (Revoke / Delete & Message Edit)
+	if pm := unwrapped.GetProtocolMessage(); pm != nil && pm.GetKey() != nil {
+		targetID := pm.GetKey().GetID()
+		switch pm.GetType() {
+		case waE2E.ProtocolMessage_REVOKE:
+			if updated, err := b.db.MarkMessageDeleted("whatsapp", targetID); err == nil && updated != nil {
+				if b.cb.OnMessageUpdated != nil {
+					b.cb.OnMessageUpdated(*updated)
+				}
+			}
+			return
+		case waE2E.ProtocolMessage_MESSAGE_EDIT:
+			if em := pm.GetEditedMessage(); em != nil {
+				info := extractMessageInfo(unwrapMessage(em))
+				if info.Body != "" {
+					if updated, err := b.db.EditMessageBody("whatsapp", targetID, info.Body); err == nil && updated != nil {
+						if b.cb.OnMessageUpdated != nil {
+							b.cb.OnMessageUpdated(*updated)
+						}
+					}
+				}
+			}
+			return
+		}
+	}
+
 	info := extractMessageInfo(unwrapped)
 	if info.Body == "" && info.MediaType == "" {
 		return
@@ -791,6 +1145,13 @@ func (b *Bridge) handleMessage(evt *events.Message) {
 		protoBytes, _ = proto.Marshal(unwrapped)
 	}
 
+	replySender := info.ReplyToSender
+	if replySender != "" {
+		if rJID, err := types.ParseJID(replySender); err == nil {
+			replySender = b.resolveContactName(b.canonicalJID(rJID))
+		}
+	}
+
 	msg := storage.Message{
 		ID:            evt.Info.ID,
 		ChatID:        chatID,
@@ -805,6 +1166,9 @@ func (b *Bridge) handleMessage(evt *events.Message) {
 		MediaDuration: info.MediaDuration,
 		MediaFilename: info.MediaFilename,
 		HasMediaProto: len(protoBytes) > 0,
+		ReplyToID:     info.ReplyToID,
+		ReplyToSender: replySender,
+		ReplyToBody:   info.ReplyToBody,
 	}
 
 	inserted, err := b.db.InsertMessage(msg, protoBytes, true)
@@ -813,9 +1177,6 @@ func (b *Bridge) handleMessage(evt *events.Message) {
 	}
 
 	muted := b.db.IsChatMuted(chatID)
-
-	// Only fetch avatar / media eagerly if the chat is currently open in a visible window.
-	// Muted or closed chats keep SSD & network quiet until the user actually clicks them!
 	chatOpen := b.cb.IsChatOpenInUI != nil && b.cb.IsChatOpenInUI(chatID)
 	if chatOpen {
 		go b.EnsureAvatar(chatID)
@@ -852,7 +1213,8 @@ func (b *Bridge) handleHistorySync(evt *events.HistorySync) {
 		return
 	}
 
-	// Ingest pushnames bundled inside HistorySync so contact names resolve immediately.
+	// Batch pushnames in a single transaction
+	pnBatch := make([]storage.ContactBatchItem, 0, len(evt.Data.GetPushnames()))
 	for _, pn := range evt.Data.GetPushnames() {
 		if pn == nil || strings.TrimSpace(pn.GetPushname()) == "" || pn.GetID() == "" {
 			continue
@@ -863,14 +1225,21 @@ func (b *Bridge) handleHistorySync(evt *events.HistorySync) {
 			if canon.Server == types.DefaultUserServer && canon.User != "" {
 				phone = "+" + canon.User
 			}
-			_ = b.db.UpsertContact(canon.String(), "whatsapp", phone, "", strings.TrimSpace(pn.GetPushname()))
+			pnBatch = append(pnBatch, storage.ContactBatchItem{
+				JID:      canon.String(),
+				RawJID:   jid.String(),
+				Network:  "whatsapp",
+				Phone:    phone,
+				PushName: strings.TrimSpace(pn.GetPushname()),
+			})
 		}
 	}
-
-	// Sync any contacts we already have so history sync resolves names accurately.
+	_ = b.db.UpsertContactsBatch(pnBatch)
 	b.syncContactsFromStore()
 
 	changed := false
+	msgBatch := make([]storage.MessageBatchItem, 0, 256)
+
 	for _, conv := range evt.Data.GetConversations() {
 		rawChatID := conv.GetID()
 		if rawChatID == "" || rawChatID == "status@broadcast" {
@@ -954,36 +1323,44 @@ func (b *Bridge) handleHistorySync(evt *events.HistorySync) {
 				protoBytes, _ = proto.Marshal(unwrapped)
 			}
 
-			inserted, _ := b.db.InsertMessage(storage.Message{
-				ID:            msgID,
-				ChatID:        chatID,
-				Network:       "whatsapp",
-				SenderID:      senderJID.String(),
-				SenderName:    senderName,
-				Body:          info.Body,
-				Timestamp:     ts,
-				IsFromMe:      parsed.Info.IsFromMe,
-				MediaType:     info.MediaType,
-				MediaMime:     info.MediaMime,
-				MediaDuration: info.MediaDuration,
-				MediaFilename: info.MediaFilename,
-				HasMediaProto: len(protoBytes) > 0,
-			}, protoBytes, false)
-			if inserted {
-				changed = true
-			}
+			msgBatch = append(msgBatch, storage.MessageBatchItem{
+				Msg: storage.Message{
+					ID:            msgID,
+					ChatID:        chatID,
+					Network:       "whatsapp",
+					SenderID:      senderJID.String(),
+					SenderName:    senderName,
+					Body:          info.Body,
+					Timestamp:     ts,
+					IsFromMe:      parsed.Info.IsFromMe,
+					MediaType:     info.MediaType,
+					MediaMime:     info.MediaMime,
+					MediaDuration: info.MediaDuration,
+					MediaFilename: info.MediaFilename,
+					HasMediaProto: len(protoBytes) > 0,
+					ReplyToID:     info.ReplyToID,
+					ReplyToSender: info.ReplyToSender,
+					ReplyToBody:   info.ReplyToBody,
+				},
+				MediaProto: protoBytes,
+			})
 		}
 
-		go b.EnsureAvatar(chatID)
+		if b.db.ShouldCheckAvatar(chatID, avatarNegativeCacheTTL) {
+			go b.EnsureAvatar(chatID)
+		}
+	}
+
+	if n, _ := b.db.InsertMessagesBatch(msgBatch); n > 0 {
+		changed = true
 	}
 
 	if changed && b.cb.OnChatsUpdated != nil {
 		b.cb.OnChatsUpdated()
 	}
+	debug.FreeOSMemory()
 }
 
-// canonicalJID resolves WhatsApp LID JIDs (@lid) to their phone-number JID (@s.whatsapp.net)
-// when known, preventing split chats and missing contact names.
 func (b *Bridge) canonicalJID(jid types.JID) types.JID {
 	jid = jid.ToNonAD()
 	if jid.Server != types.HiddenUserServer {
@@ -1086,7 +1463,6 @@ func bestContactName(info types.ContactInfo) string {
 	return ""
 }
 
-// unwrapMessage extracts inner messages from disappearing/ephemeral/view-once wrappers.
 func unwrapMessage(msg *waE2E.Message) *waE2E.Message {
 	for i := 0; i < 4 && msg != nil; i++ {
 		switch {
@@ -1111,6 +1487,21 @@ type extractedMsg struct {
 	MediaMime     string
 	MediaDuration int
 	MediaFilename string
+	ReplyToID     string
+	ReplyToSender string
+	ReplyToBody   string
+}
+
+func extractContextReply(ci *waE2E.ContextInfo) (string, string, string) {
+	if ci == nil || ci.GetStanzaID() == "" {
+		return "", "", ""
+	}
+	qBody := ""
+	if qm := ci.GetQuotedMessage(); qm != nil {
+		qInfo := extractMessageInfo(unwrapMessage(qm))
+		qBody = qInfo.Body
+	}
+	return ci.GetStanzaID(), ci.GetParticipant(), qBody
 }
 
 func extractMessageInfo(msg *waE2E.Message) extractedMsg {
@@ -1121,17 +1512,27 @@ func extractMessageInfo(msg *waE2E.Message) extractedMsg {
 		return extractedMsg{Body: s}
 	}
 	if ext := msg.GetExtendedTextMessage(); ext != nil && ext.GetText() != "" {
-		return extractedMsg{Body: ext.GetText()}
+		rID, rSender, rBody := extractContextReply(ext.GetContextInfo())
+		return extractedMsg{
+			Body:          ext.GetText(),
+			ReplyToID:     rID,
+			ReplyToSender: rSender,
+			ReplyToBody:   rBody,
+		}
 	}
 	if img := msg.GetImageMessage(); img != nil {
 		body := strings.TrimSpace(img.GetCaption())
 		if body == "" {
 			body = "Photo"
 		}
+		rID, rSender, rBody := extractContextReply(img.GetContextInfo())
 		return extractedMsg{
-			Body:      body,
-			MediaType: "image",
-			MediaMime: img.GetMimetype(),
+			Body:          body,
+			MediaType:     "image",
+			MediaMime:     img.GetMimetype(),
+			ReplyToID:     rID,
+			ReplyToSender: rSender,
+			ReplyToBody:   rBody,
 		}
 	}
 	if vid := msg.GetVideoMessage(); vid != nil {
@@ -1139,11 +1540,15 @@ func extractMessageInfo(msg *waE2E.Message) extractedMsg {
 		if body == "" {
 			body = "Video"
 		}
+		rID, rSender, rBody := extractContextReply(vid.GetContextInfo())
 		return extractedMsg{
 			Body:          body,
 			MediaType:     "video",
 			MediaMime:     vid.GetMimetype(),
 			MediaDuration: int(vid.GetSeconds()),
+			ReplyToID:     rID,
+			ReplyToSender: rSender,
+			ReplyToBody:   rBody,
 		}
 	}
 	if aud := msg.GetAudioMessage(); aud != nil {
@@ -1151,11 +1556,15 @@ func extractMessageInfo(msg *waE2E.Message) extractedMsg {
 		if aud.GetPTT() {
 			label = "Voice Note"
 		}
+		rID, rSender, rBody := extractContextReply(aud.GetContextInfo())
 		return extractedMsg{
 			Body:          label,
 			MediaType:     "audio",
 			MediaMime:     aud.GetMimetype(),
 			MediaDuration: int(aud.GetSeconds()),
+			ReplyToID:     rID,
+			ReplyToSender: rSender,
+			ReplyToBody:   rBody,
 		}
 	}
 	if st := msg.GetStickerMessage(); st != nil {
@@ -1170,14 +1579,43 @@ func extractMessageInfo(msg *waE2E.Message) extractedMsg {
 		if fn == "" {
 			fn = "Document"
 		}
+		rID, rSender, rBody := extractContextReply(doc.GetContextInfo())
 		return extractedMsg{
 			Body:          fn,
 			MediaType:     "document",
 			MediaMime:     doc.GetMimetype(),
 			MediaFilename: fn,
+			ReplyToID:     rID,
+			ReplyToSender: rSender,
+			ReplyToBody:   rBody,
 		}
 	}
 	return extractedMsg{}
+}
+
+func classifyOutgoingMedia(ext, mimeType string, isVoice bool) string {
+	if isVoice {
+		return "audio"
+	}
+	m := strings.ToLower(mimeType)
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic":
+		return "image"
+	case ".mp4", ".mov", ".m4v", ".webm":
+		return "video"
+	case ".m4a", ".mp3", ".ogg", ".opus", ".aac", ".wav", ".caf":
+		return "audio"
+	}
+	if strings.HasPrefix(m, "image/") {
+		return "image"
+	}
+	if strings.HasPrefix(m, "video/") {
+		return "video"
+	}
+	if strings.HasPrefix(m, "audio/") {
+		return "audio"
+	}
+	return "document"
 }
 
 func safeFilename(id string) string {
@@ -1185,13 +1623,13 @@ func safeFilename(id string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func extForMedia(mediaType, mime, origName string) string {
+func extForMedia(mediaType, mimeStr, origName string) string {
 	if origName != "" {
 		if ext := filepath.Ext(origName); ext != "" && len(ext) <= 10 {
 			return ext
 		}
 	}
-	m := strings.ToLower(mime)
+	m := strings.ToLower(mimeStr)
 	switch mediaType {
 	case "image":
 		if strings.Contains(m, "png") {
