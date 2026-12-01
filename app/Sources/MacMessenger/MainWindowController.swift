@@ -1,7 +1,7 @@
 import AppKit
 
 /// Pure AppKit two-pane messenger window (no SwiftUI overhead, no blurs, no timers, dGPU stays off).
-final class MainWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+final class MainWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     private let ipc: IPCClient
 
     private let splitView = NSSplitView()
