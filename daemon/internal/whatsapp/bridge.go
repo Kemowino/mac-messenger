@@ -626,7 +626,7 @@ func (b *Bridge) handleEvent(raw any) {
 		b.handleArchiveEvent(e)
 
 	case *events.AppStateSyncComplete:
-		if e.Name == appstate.WAPatchCriticalUnblockLow || e.Name == appstate.WAPatchRegular {
+		if e.Name == appstate.WAPatchCriticalUnblockLow || e.Name == appstate.WAPatchRegular || e.Name == appstate.WAPatchRegularLow || e.Name == appstate.WAPatchRegularHigh {
 			go func() {
 				b.syncContactsFromStore()
 				b.refreshAllChatTitlesAndAvatars()
@@ -822,6 +822,21 @@ func (b *Bridge) handleHistorySync(evt *events.HistorySync) {
 	b.mu.RUnlock()
 	if cli == nil {
 		return
+	}
+
+	// Ingest pushnames bundled inside HistorySync so contact names resolve immediately.
+	for _, pn := range evt.Data.GetPushnames() {
+		if pn == nil || strings.TrimSpace(pn.GetPushname()) == "" || pn.GetID() == "" {
+			continue
+		}
+		if jid, err := types.ParseJID(pn.GetID()); err == nil {
+			canon := b.canonicalJID(jid)
+			phone := ""
+			if canon.Server == types.DefaultUserServer && canon.User != "" {
+				phone = "+" + canon.User
+			}
+			_ = b.db.UpsertContact(canon.String(), "whatsapp", phone, "", strings.TrimSpace(pn.GetPushname()))
+		}
 	}
 
 	// Sync any contacts we already have so history sync resolves names accurately.
