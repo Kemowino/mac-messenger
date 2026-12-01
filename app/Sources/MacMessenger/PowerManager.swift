@@ -1,8 +1,6 @@
 import AppKit
 import Network
 
-/// Hooks macOS sleep/wake and Wi-Fi transitions so chatd never gets stuck on
-/// half-open zombie TCP sockets after opening the MacBook lid.
 final class PowerManager {
     private let onWillSleep: () -> Void
     private let onWakeOrReconnect: () -> Void

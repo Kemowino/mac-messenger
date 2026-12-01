@@ -3,8 +3,10 @@ import Foundation
 struct Chat: Codable, Equatable {
     let id: String
     let network: String
-    let title: String
+    var title: String
     let isGroup: Bool
+    var isArchived: Bool
+    var avatarPath: String?
     let lastMessage: String
     let lastTimestamp: Int64
     let unreadCount: Int
@@ -12,9 +14,29 @@ struct Chat: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, network, title
         case isGroup = "is_group"
+        case isArchived = "is_archived"
+        case avatarPath = "avatar_path"
         case lastMessage = "last_message"
         case lastTimestamp = "last_timestamp"
         case unreadCount = "unread_count"
+    }
+}
+
+struct ContactItem: Codable, Equatable {
+    let jid: String
+    let network: String
+    let phone: String?
+    let fullName: String?
+    let pushName: String?
+    let displayName: String
+    var avatarPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case jid, network, phone
+        case fullName = "full_name"
+        case pushName = "push_name"
+        case displayName = "display_name"
+        case avatarPath = "avatar_path"
     }
 }
 
@@ -27,6 +49,12 @@ struct ChatMessage: Codable, Equatable {
     let body: String
     let timestamp: Int64
     let isFromMe: Bool
+    let mediaType: String?
+    let mediaMime: String?
+    var mediaPath: String?
+    let mediaDuration: Int?
+    let mediaFilename: String?
+    let hasMediaProto: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id, network, body, timestamp
@@ -34,25 +62,36 @@ struct ChatMessage: Codable, Equatable {
         case senderID = "sender_id"
         case senderName = "sender_name"
         case isFromMe = "is_from_me"
+        case mediaType = "media_type"
+        case mediaMime = "media_mime"
+        case mediaPath = "media_path"
+        case mediaDuration = "media_duration"
+        case mediaFilename = "media_filename"
+        case hasMediaProto = "has_media_proto"
     }
 }
 
 struct IPCRequest: Codable {
     let cmd: String
     let chatID: String?
+    let msgID: String?
     let text: String?
     let limit: Int?
+    let archived: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case cmd, text, limit
+        case cmd, text, limit, archived
         case chatID = "chat_id"
+        case msgID = "msg_id"
     }
 
-    init(cmd: String, chatID: String? = nil, text: String? = nil, limit: Int? = nil) {
+    init(cmd: String, chatID: String? = nil, msgID: String? = nil, text: String? = nil, limit: Int? = nil, archived: Bool? = nil) {
         self.cmd = cmd
         self.chatID = chatID
+        self.msgID = msgID
         self.text = text
         self.limit = limit
+        self.archived = archived
     }
 }
 
@@ -63,13 +102,22 @@ struct IPCEvent: Codable {
     let error: String?
     let chatID: String?
     let chatName: String?
+    let msgID: String?
+    let mediaPath: String?
+    let mediaType: String?
+    let avatarPath: String?
     let chats: [Chat]?
+    let contacts: [ContactItem]?
     let messages: [ChatMessage]?
     let message: ChatMessage?
 
     enum CodingKeys: String, CodingKey {
-        case type, status, code, error, chats, messages, message
+        case type, status, code, error, chats, contacts, messages, message
         case chatID = "chat_id"
         case chatName = "chat_name"
+        case msgID = "msg_id"
+        case mediaPath = "media_path"
+        case mediaType = "media_type"
+        case avatarPath = "avatar_path"
     }
 }

@@ -41,7 +41,7 @@ final class IPCClient {
         ioQueue.async { [weak self] in
             guard let self = self, self.fd >= 0 else { return }
             guard var payload = try? self.encoder.encode(request) else { return }
-            payload.append(0x0A) // newline delimiter
+            payload.append(0x0A)
             payload.withUnsafeBytes { rawBuf in
                 guard let base = rawBuf.baseAddress else { return }
                 var total = 0
@@ -84,7 +84,7 @@ final class IPCClient {
         let proc = Process()
         proc.executableURL = daemonURL
         var env = ProcessInfo.processInfo.environment
-        env["GOMEMLIMIT"] = "64MiB"
+        env["GOMEMLIMIT"] = "96MiB"
         proc.environment = env
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
@@ -126,11 +126,9 @@ final class IPCClient {
             return false
         }
 
-        // Prevent SIGPIPE crashes if daemon restarts.
         var noSigPipe: Int32 = 1
         Darwin.setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
-        // Non-blocking read driven strictly by kernel kqueue.
         let flags = Darwin.fcntl(sock, F_GETFL, 0)
         _ = Darwin.fcntl(sock, F_SETFL, flags | O_NONBLOCK)
 
@@ -150,7 +148,7 @@ final class IPCClient {
     }
 
     private func drainSocketLocked() {
-        var temp = [UInt8](repeating: 0, count: 16384)
+        var temp = [UInt8](repeating: 0, count: 32768)
         while fd >= 0 {
             let n = Darwin.read(fd, &temp, temp.count)
             if n > 0 {

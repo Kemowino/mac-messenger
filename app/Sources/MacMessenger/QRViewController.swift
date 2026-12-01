@@ -1,7 +1,6 @@
 import AppKit
 import CoreImage
 
-/// Native CoreImage QR pairing view (zero webviews, zero third-party deps).
 final class QRViewController: NSViewController {
     private let imageView = NSImageView()
     private let statusLabel = NSTextField(labelWithString: "Waiting for WhatsApp QR code...")
@@ -69,9 +68,5 @@ final class QRViewController: NSViewController {
 
         imageView.image = img
         statusLabel.stringValue = "Scan now with WhatsApp on your phone"
-    }
-
-    func setStatusText(_ text: String) {
-        statusLabel.stringValue = text
     }
 }

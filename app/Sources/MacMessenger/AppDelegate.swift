@@ -29,7 +29,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         ipc.start()
     }
 
-    // Keep UI process alive in macOS App Nap when user presses Cmd+W so notifications stay instant.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
@@ -38,7 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         if !flag {
             mainWindowController?.showWindow(nil)
             NSApp.activate(ignoringOtherApps: true)
-            ipc.send(IPCRequest(cmd: "list_chats", limit: 200))
+            ipc.send(IPCRequest(cmd: "list_chats", limit: 300))
+            ipc.send(IPCRequest(cmd: "list_contacts", limit: 800))
         }
         return true
     }
@@ -54,28 +54,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
     private func setupMenus() {
         let mainMenu = NSMenu()
 
-        // App Menu
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu(title: "MacMessenger")
+        appMenu.addItem(withTitle: "Sync Contacts, Names & Archives Now", action: #selector(syncAllNow), keyEquivalent: "s")
+        appMenu.addItem(withTitle: "Force Reconnect", action: #selector(forceReconnect), keyEquivalent: "r")
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Enable 24/7 Background Daemon (LaunchAgent)", action: #selector(installLaunchAgent), keyEquivalent: "")
         appMenu.addItem(withTitle: "Remove Background Daemon", action: #selector(removeLaunchAgent), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "Force Reconnect", action: #selector(forceReconnect), keyEquivalent: "r")
         appMenu.addItem(withTitle: "Log Out WhatsApp", action: #selector(logoutWhatsApp), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Hide MacMessenger", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(withTitle: "Quit MacMessenger", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
 
-        // File Menu (Cmd+W to hide window cleanly into App Nap)
         let fileMenuItem = NSMenuItem()
         mainMenu.addItem(fileMenuItem)
         let fileMenu = NSMenu(title: "File")
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileMenuItem.submenu = fileMenu
 
-        // Edit Menu (enables Cmd+C / Cmd+V / Cmd+A / Cmd+Z in text fields)
         let editMenuItem = NSMenuItem()
         mainMenu.addItem(editMenuItem)
         let editMenu = NSMenu(title: "Edit")
@@ -91,10 +90,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         NSApp.mainMenu = mainMenu
     }
 
+    @objc private func syncAllNow() {
+        ipc.send(IPCRequest(cmd: "sync_all"))
+    }
+
     @objc private func installLaunchAgent() {
         do {
             try LaunchAgentManager.install()
-            showAlert(title: "Background Daemon Enabled", message: "chatd is now registered as a low-power LaunchAgent. You will receive instant WhatsApp notifications even when MacMessenger's window is closed or quit.")
+            showAlert(title: "Background Daemon Enabled", message: "chatd is now registered as a low-power LaunchAgent. You will receive instant WhatsApp notifications even when MacMessenger is quit.")
         } catch {
             showAlert(title: "Could Not Enable Daemon", message: error.localizedDescription)
         }
@@ -116,7 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
     @objc private func logoutWhatsApp() {
         let alert = NSAlert()
         alert.messageText = "Log out of WhatsApp?"
-        alert.informativeText = "This will unlink this Mac from WhatsApp and show a new QR code."
+        alert.informativeText = "This will unlink this Mac from WhatsApp and show a new QR code. Re-linking also triggers a fresh full history sync with all media metadata."
         alert.addButton(withTitle: "Log Out")
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn {
@@ -135,7 +138,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
 
     func ipcDidChangeConnection(connected: Bool) {
         if connected {
-            ipc.send(IPCRequest(cmd: "list_chats", limit: 200))
+            ipc.send(IPCRequest(cmd: "list_chats", limit: 300))
+            ipc.send(IPCRequest(cmd: "list_contacts", limit: 800))
         } else {
             mainWindowController?.updateStatus("reconnecting daemon")
         }
@@ -156,6 +160,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
             if let chats = event.chats {
                 mainWindowController?.updateChats(chats)
             }
+        case "contacts":
+            if let contacts = event.contacts {
+                mainWindowController?.updateContacts(contacts)
+            }
         case "messages":
             if let chatID = event.chatID, let msgs = event.messages {
                 mainWindowController?.updateMessages(for: chatID, items: msgs)
@@ -164,6 +172,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
             if let msg = event.message {
                 mainWindowController?.appendMessage(msg)
                 maybePostNotification(msg: msg, chatName: event.chatName)
+            }
+        case "media_ready":
+            if let chatID = event.chatID, let msgID = event.msgID, let path = event.mediaPath {
+                mainWindowController?.updateMediaReady(chatID: chatID, msgID: msgID, mediaPath: path)
+            }
+        case "avatar_ready":
+            if let jid = event.chatID, let path = event.avatarPath {
+                mainWindowController?.updateAvatar(jid: jid, path: path)
             }
         case "error":
             if let err = event.error {
@@ -191,8 +207,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         let req = UNNotificationRequest(identifier: "wa-\(msg.id)", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
-
-    // MARK: - UNUserNotificationCenterDelegate
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,

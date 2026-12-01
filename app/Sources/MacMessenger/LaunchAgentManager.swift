@@ -1,8 +1,6 @@
 import Foundation
 import Darwin
 
-/// Installs or removes a low-priority macOS LaunchAgent for chatd so messages arrive
-/// 24/7 with ProcessType=Background and LowPriorityBackgroundIO even when the UI is quit.
 enum LaunchAgentManager {
     static let label = "com.macmessenger.chatd"
 
@@ -36,7 +34,7 @@ enum LaunchAgentManager {
             "LowPriorityIO": true,
             "LowPriorityBackgroundIO": true,
             "EnvironmentVariables": [
-                "GOMEMLIMIT": "64MiB"
+                "GOMEMLIMIT": "96MiB"
             ]
         ]
 

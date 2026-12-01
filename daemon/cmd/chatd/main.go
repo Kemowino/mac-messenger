@@ -32,8 +32,8 @@ func socketPath() string {
 }
 
 func main() {
-	// Keep Go heap strictly bounded for near-zero idle footprint on 2017 Intel MacBook Pro.
-	debug.SetMemoryLimit(64 << 20)
+	// Keep Go heap strictly bounded (96 MiB gives smooth media download bursts while staying lean).
+	debug.SetMemoryLimit(96 << 20)
 
 	dir, err := dataDir()
 	if err != nil {
@@ -77,16 +77,43 @@ func main() {
 					ChatName: chatTitle,
 					Message:  msg,
 				})
-				if chats, err := db.ListChats(200); err == nil {
+				if chats, err := db.ListChats(300); err == nil {
 					server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
 				}
 			}
 		},
 		OnChatsUpdated: func() {
 			if server != nil {
-				if chats, err := db.ListChats(200); err == nil {
+				if chats, err := db.ListChats(300); err == nil {
 					server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
 				}
+			}
+		},
+		OnContactsUpdated: func() {
+			if server != nil {
+				if contacts, err := db.ListContacts(800); err == nil {
+					server.Broadcast(ipc.Event{Type: "contacts", Contacts: contacts})
+				}
+			}
+		},
+		OnMediaReady: func(chatID, msgID, mediaPath, mediaType string) {
+			if server != nil {
+				server.Broadcast(ipc.Event{
+					Type:      "media_ready",
+					ChatID:    chatID,
+					MsgID:     msgID,
+					MediaPath: mediaPath,
+					MediaType: mediaType,
+				})
+			}
+		},
+		OnAvatarReady: func(jid, avatarPath string) {
+			if server != nil {
+				server.Broadcast(ipc.Event{
+					Type:       "avatar_ready",
+					ChatID:     jid,
+					AvatarPath: avatarPath,
+				})
 			}
 		},
 		HasActiveUI: func() bool {
@@ -94,7 +121,7 @@ func main() {
 		},
 	}
 
-	wa, err = whatsapp.NewBridge(ctx, filepath.Join(dir, "wa_session.db"), db, cb)
+	wa, err = whatsapp.NewBridge(ctx, dir, db, cb)
 	if err != nil {
 		log.Fatalf("chatd: whatsapp init: %v", err)
 	}
@@ -105,8 +132,11 @@ func main() {
 		if qr != "" {
 			_ = c.Send(ipc.Event{Type: "qr", Code: qr})
 		}
-		if chats, err := db.ListChats(200); err == nil {
+		if chats, err := db.ListChats(300); err == nil {
 			_ = c.Send(ipc.Event{Type: "chats", Chats: chats})
+		}
+		if contacts, err := db.ListContacts(800); err == nil {
+			_ = c.Send(ipc.Event{Type: "contacts", Contacts: contacts})
 		}
 	}
 
@@ -120,6 +150,14 @@ func main() {
 			}
 			_ = c.Send(ipc.Event{Type: "chats", Chats: chats})
 
+		case "list_contacts":
+			contacts, err := db.ListContacts(req.Limit)
+			if err != nil {
+				_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
+				return
+			}
+			_ = c.Send(ipc.Event{Type: "contacts", Contacts: contacts})
+
 		case "get_messages":
 			msgs, err := db.ListMessages(req.ChatID, req.Limit)
 			if err != nil {
@@ -127,10 +165,42 @@ func main() {
 				return
 			}
 			_ = c.Send(ipc.Event{Type: "messages", ChatID: req.ChatID, Messages: msgs})
+			// Lazily download any undownloaded photos, stickers, voice notes, videos in this chat
+			go wa.DownloadPendingMediaForChat(req.ChatID)
+			go wa.EnsureAvatar(req.ChatID)
+
+		case "download_media":
+			if req.MsgID != "" {
+				go wa.DownloadMediaByID(req.MsgID)
+			}
+
+		case "open_contact":
+			if req.ChatID != "" {
+				_ = db.UpsertChat(storage.Chat{
+					ID:      req.ChatID,
+					Network: "whatsapp",
+					Title:   req.Text,
+				})
+				go wa.EnsureAvatar(req.ChatID)
+				if chats, err := db.ListChats(300); err == nil {
+					server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
+				}
+			}
+
+		case "set_archived":
+			if req.ChatID != "" {
+				_ = db.SetChatArchived(req.ChatID, req.Archived)
+				if chats, err := db.ListChats(300); err == nil {
+					server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
+				}
+			}
+
+		case "sync_all":
+			go wa.SyncAll(true)
 
 		case "mark_read":
 			_ = db.MarkChatRead(req.ChatID)
-			if chats, err := db.ListChats(200); err == nil {
+			if chats, err := db.ListChats(300); err == nil {
 				server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
 			}
 
@@ -145,7 +215,7 @@ func main() {
 				ChatID:  msg.ChatID,
 				Message: msg,
 			})
-			if chats, err := db.ListChats(200); err == nil {
+			if chats, err := db.ListChats(300); err == nil {
 				server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
 			}
 

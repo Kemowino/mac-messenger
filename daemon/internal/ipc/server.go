@@ -10,22 +10,29 @@ import (
 )
 
 type Request struct {
-	Cmd    string `json:"cmd"`
-	ChatID string `json:"chat_id,omitempty"`
-	Text   string `json:"text,omitempty"`
-	Limit  int    `json:"limit,omitempty"`
+	Cmd      string `json:"cmd"`
+	ChatID   string `json:"chat_id,omitempty"`
+	MsgID    string `json:"msg_id,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+	Archived bool   `json:"archived,omitempty"`
 }
 
 type Event struct {
-	Type     string `json:"type"`
-	Status   string `json:"status,omitempty"`
-	Code     string `json:"code,omitempty"`
-	Error    string `json:"error,omitempty"`
-	ChatID   string `json:"chat_id,omitempty"`
-	ChatName string `json:"chat_name,omitempty"`
-	Chats    any    `json:"chats,omitempty"`
-	Messages any    `json:"messages,omitempty"`
-	Message  any    `json:"message,omitempty"`
+	Type       string `json:"type"`
+	Status     string `json:"status,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Error      string `json:"error,omitempty"`
+	ChatID     string `json:"chat_id,omitempty"`
+	ChatName   string `json:"chat_name,omitempty"`
+	MsgID      string `json:"msg_id,omitempty"`
+	MediaPath  string `json:"media_path,omitempty"`
+	MediaType  string `json:"media_type,omitempty"`
+	AvatarPath string `json:"avatar_path,omitempty"`
+	Chats      any    `json:"chats,omitempty"`
+	Contacts   any    `json:"contacts,omitempty"`
+	Messages   any    `json:"messages,omitempty"`
+	Message    any    `json:"message,omitempty"`
 }
 
 type Handler func(conn *ClientConn, req Request)
@@ -100,7 +107,7 @@ func (s *Server) readLoop(client *ClientConn) {
 	}()
 
 	scanner := bufio.NewScanner(client.conn)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) == 0 {

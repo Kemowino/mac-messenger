@@ -2,14 +2,21 @@ package whatsapp
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
@@ -19,34 +26,54 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 
+	"macmessenger/daemon/internal/media"
 	"macmessenger/daemon/internal/storage"
 )
 
 type Callbacks struct {
-	OnStatus       func(status string)
-	OnQR           func(code string)
-	OnNewMessage   func(msg storage.Message, chatTitle string)
-	OnChatsUpdated func()
-	HasActiveUI    func() bool
+	OnStatus          func(status string)
+	OnQR              func(code string)
+	OnNewMessage      func(msg storage.Message, chatTitle string)
+	OnChatsUpdated    func()
+	OnContactsUpdated func()
+	OnMediaReady      func(chatID, msgID, mediaPath, mediaType string)
+	OnAvatarReady     func(jid, avatarPath string)
+	HasActiveUI       func() bool
 }
 
 type Bridge struct {
-	ctx       context.Context
-	db        *storage.Store
-	container *sqlstore.Container
-	client    *whatsmeow.Client
-	cb        Callbacks
+	ctx        context.Context
+	db         *storage.Store
+	dataDir    string
+	mediaDir   string
+	avatarDir  string
+	container  *sqlstore.Container
+	client     *whatsmeow.Client
+	httpClient *http.Client
+	cb         Callbacks
 
-	mu        sync.RWMutex
-	status    string
-	currentQR string
-	sleeping  bool
+	mu             sync.RWMutex
+	status         string
+	currentQR      string
+	sleeping       bool
+	dlSem          chan struct{}
+	avatarSem      chan struct{}
+	avatarInFlight map[string]bool
+	avatarMu       sync.Mutex
+	mediaInFlight  map[string]bool
+	mediaMu        sync.Mutex
 }
 
-func NewBridge(ctx context.Context, waSessionPath string, db *storage.Store, cb Callbacks) (*Bridge, error) {
+func NewBridge(ctx context.Context, dataDir string, db *storage.Store, cb Callbacks) (*Bridge, error) {
 	store.DeviceProps.Os = proto.String("MacMessenger")
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_DESKTOP.Enum()
 
+	mediaDir := filepath.Join(dataDir, "media")
+	avatarDir := filepath.Join(dataDir, "avatars")
+	_ = os.MkdirAll(mediaDir, 0700)
+	_ = os.MkdirAll(avatarDir, 0700)
+
+	waSessionPath := filepath.Join(dataDir, "wa_session.db")
 	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", waSessionPath)
 	container, err := sqlstore.New(ctx, "sqlite", dsn, waLog.Noop)
 	if err != nil {
@@ -54,11 +81,19 @@ func NewBridge(ctx context.Context, waSessionPath string, db *storage.Store, cb 
 	}
 
 	b := &Bridge{
-		ctx:       ctx,
-		db:        db,
-		container: container,
-		cb:        cb,
-		status:    "starting",
+		ctx:            ctx,
+		db:             db,
+		dataDir:        dataDir,
+		mediaDir:       mediaDir,
+		avatarDir:      avatarDir,
+		container:      container,
+		httpClient:     &http.Client{Timeout: 20 * time.Second},
+		cb:             cb,
+		status:         "starting",
+		dlSem:          make(chan struct{}, 3),
+		avatarSem:      make(chan struct{}, 3),
+		avatarInFlight: make(map[string]bool),
+		mediaInFlight:  make(map[string]bool),
 	}
 	if err := b.initClient(); err != nil {
 		return nil, err
@@ -84,7 +119,6 @@ func (b *Bridge) Start() {
 	b.mu.RLock()
 	cli := b.client
 	b.mu.RUnlock()
-
 	if cli == nil {
 		return
 	}
@@ -154,8 +188,6 @@ func (b *Bridge) setStatus(st string) {
 	}
 }
 
-// PrepareSleep cleanly closes the socket before macOS suspends Wi-Fi,
-// preventing zombie TCP connections and multi-minute delays after wake.
 func (b *Bridge) PrepareSleep() {
 	b.mu.Lock()
 	b.sleeping = true
@@ -168,7 +200,6 @@ func (b *Bridge) PrepareSleep() {
 	b.setStatus("sleeping")
 }
 
-// WakeReconnect immediately re-establishes the socket when macOS wakes or Wi-Fi returns.
 func (b *Bridge) WakeReconnect() {
 	b.mu.Lock()
 	b.sleeping = false
@@ -187,7 +218,6 @@ func (b *Bridge) WakeReconnect() {
 	}
 	b.setStatus("connecting")
 	go func() {
-		// Brief backoff retries in case Wi-Fi DHCP is still settling on wake.
 		delays := []time.Duration{0, 1500 * time.Millisecond, 3 * time.Second, 6 * time.Second}
 		for _, d := range delays {
 			if d > 0 {
@@ -227,6 +257,285 @@ func (b *Bridge) Logout() error {
 	return nil
 }
 
+// SyncAll pulls AppState (contacts + archived chats), joined group subjects,
+// refreshes all stored chat titles via LID/phone contact resolution, and fetches missing avatars.
+func (b *Bridge) SyncAll(fullAppState bool) {
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return
+	}
+
+	// 1. Fetch WhatsApp AppState patches (this populates contacts + archived states).
+	patches := []appstate.WAPatchName{
+		appstate.WAPatchCriticalUnblockLow,
+		appstate.WAPatchRegular,
+		appstate.WAPatchRegularLow,
+		appstate.WAPatchRegularHigh,
+	}
+	for _, p := range patches {
+		ctx, cancel := context.WithTimeout(b.ctx, 20*time.Second)
+		if err := cli.FetchAppState(ctx, p, fullAppState, false); err != nil {
+			log.Printf("whatsapp: FetchAppState(%s) note: %v", p, err)
+		}
+		cancel()
+	}
+
+	// 2. Sync whatsmeow's internal contact store into our unified contacts table & backfill chat names.
+	b.syncContactsFromStore()
+
+	// 3. Sync joined groups so every group has its real subject immediately.
+	ctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
+	groups, err := cli.GetJoinedGroups(ctx)
+	cancel()
+	if err == nil {
+		for _, g := range groups {
+			if g == nil {
+				continue
+			}
+			jidStr := g.JID.String()
+			name := strings.TrimSpace(g.Name)
+			if name != "" {
+				_ = b.db.UpsertChat(storage.Chat{
+					ID:      jidStr,
+					Network: "whatsapp",
+					Title:   name,
+					IsGroup: true,
+				})
+				_ = b.db.SetChatTitle(jidStr, name)
+			}
+		}
+	}
+
+	// 4. Re-resolve titles for all chats currently in DB and queue avatar fetches.
+	b.refreshAllChatTitlesAndAvatars()
+
+	if b.cb.OnContactsUpdated != nil {
+		b.cb.OnContactsUpdated()
+	}
+	if b.cb.OnChatsUpdated != nil {
+		b.cb.OnChatsUpdated()
+	}
+}
+
+func (b *Bridge) syncContactsFromStore() {
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil || cli.Store == nil || cli.Store.Contacts == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
+	contacts, err := cli.Store.Contacts.GetAllContacts(ctx)
+	cancel()
+	if err != nil {
+		log.Printf("whatsapp: GetAllContacts error: %v", err)
+		return
+	}
+
+	for jid, info := range contacts {
+		if jid.Server == types.BroadcastServer {
+			continue
+		}
+		canonJID := b.canonicalJID(jid)
+		fullName := bestContactName(info)
+		pushName := strings.TrimSpace(info.PushName)
+		phone := ""
+		if canonJID.Server == types.DefaultUserServer && canonJID.User != "" {
+			phone = "+" + canonJID.User
+		}
+
+		_ = b.db.UpsertContact(canonJID.String(), "whatsapp", phone, fullName, pushName)
+		if fullName != "" {
+			_ = b.db.SetChatTitle(canonJID.String(), fullName)
+			_ = b.db.SetChatTitle(jid.String(), fullName)
+			_ = b.db.UpdateSenderNames(canonJID.String(), fullName)
+			_ = b.db.UpdateSenderNames(jid.String(), fullName)
+		} else if pushName != "" {
+			_ = b.db.UpdateSenderNames(canonJID.String(), pushName)
+			_ = b.db.UpdateSenderNames(jid.String(), pushName)
+		}
+	}
+}
+
+func (b *Bridge) refreshAllChatTitlesAndAvatars() {
+	chatIDs, err := b.db.AllChatIDs()
+	if err != nil {
+		return
+	}
+	for _, id := range chatIDs {
+		jid, err := types.ParseJID(id)
+		if err != nil || id == "status@broadcast" {
+			continue
+		}
+		title := b.resolveChatTitle(jid, "")
+		if title != "" && title != id && !strings.HasPrefix(title, "+") && !strings.Contains(title, "@") {
+			_ = b.db.SetChatTitle(id, title)
+		}
+		go b.EnsureAvatar(id)
+	}
+}
+
+func (b *Bridge) EnsureAvatar(jidStr string) {
+	if jidStr == "" || jidStr == "status@broadcast" {
+		return
+	}
+
+	// Check local cache first so we don't hit WhatsApp servers repeatedly.
+	safe := safeFilename(jidStr) + ".jpg"
+	localPath := filepath.Join(b.avatarDir, safe)
+	if info, err := os.Stat(localPath); err == nil && info.Size() > 0 {
+		_ = b.db.SetAvatarPath(jidStr, localPath)
+		return
+	}
+
+	b.avatarMu.Lock()
+	if b.avatarInFlight[jidStr] {
+		b.avatarMu.Unlock()
+		return
+	}
+	b.avatarInFlight[jidStr] = true
+	b.avatarMu.Unlock()
+
+	defer func() {
+		b.avatarMu.Lock()
+		delete(b.avatarInFlight, jidStr)
+		b.avatarMu.Unlock()
+	}()
+
+	b.avatarSem <- struct{}{}
+	defer func() { <-b.avatarSem }()
+
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return
+	}
+
+	jid, err := types.ParseJID(jidStr)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
+	pic, err := cli.GetProfilePictureInfo(ctx, jid, &whatsmeow.GetProfilePictureParams{Preview: true})
+	cancel()
+	if err != nil || pic == nil || pic.URL == "" {
+		return
+	}
+
+	req, err := http.NewRequestWithContext(b.ctx, http.MethodGet, pic.URL, nil)
+	if err != nil {
+		return
+	}
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil || len(data) == 0 {
+		return
+	}
+	if err := os.WriteFile(localPath, data, 0600); err != nil {
+		return
+	}
+	_ = b.db.SetAvatarPath(jidStr, localPath)
+	if b.cb.OnAvatarReady != nil {
+		b.cb.OnAvatarReady(jidStr, localPath)
+	}
+}
+
+func (b *Bridge) DownloadPendingMediaForChat(chatID string) {
+	items, err := b.db.GetPendingMediaForChat(chatID, 35)
+	if err != nil || len(items) == 0 {
+		return
+	}
+	for _, item := range items {
+		p := item
+		go b.downloadMediaItem(p)
+	}
+}
+
+func (b *Bridge) DownloadMediaByID(msgID string) {
+	item, err := b.db.GetPendingMediaByID("whatsapp", msgID)
+	if err != nil || item == nil {
+		return
+	}
+	go b.downloadMediaItem(*item)
+}
+
+func (b *Bridge) downloadMediaItem(item storage.PendingMedia) {
+	b.mediaMu.Lock()
+	if b.mediaInFlight[item.ID] {
+		b.mediaMu.Unlock()
+		return
+	}
+	b.mediaInFlight[item.ID] = true
+	b.mediaMu.Unlock()
+
+	defer func() {
+		b.mediaMu.Lock()
+		delete(b.mediaInFlight, item.ID)
+		b.mediaMu.Unlock()
+	}()
+
+	b.dlSem <- struct{}{}
+	defer func() { <-b.dlSem }()
+
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return
+	}
+
+	var waMsg waE2E.Message
+	if err := proto.Unmarshal(item.Proto, &waMsg); err != nil {
+		log.Printf("whatsapp: unmarshal media proto %s: %v", item.ID, err)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(b.ctx, 45*time.Second)
+	rawBytes, err := cli.DownloadAny(ctx, &waMsg)
+	cancel()
+	if err != nil || len(rawBytes) == 0 {
+		log.Printf("whatsapp: media download %s (%s) failed: %v", item.ID, item.MediaType, err)
+		return
+	}
+
+	ext := extForMedia(item.MediaType, item.MediaMime, item.Filename)
+	outBytes := rawBytes
+
+	// Remux WhatsApp Ogg/Opus voice notes to native Apple .caf so AVAudioPlayer plays them directly!
+	if item.MediaType == "audio" && (strings.Contains(strings.ToLower(item.MediaMime), "ogg") || strings.HasPrefix(string(rawBytes), "OggS")) {
+		if cafBytes, convErr := media.OggOpusToCAF(rawBytes); convErr == nil && len(cafBytes) > 0 {
+			outBytes = cafBytes
+			ext = ".caf"
+		} else if convErr != nil {
+			log.Printf("whatsapp: ogg2caf fallback for %s: %v", item.ID, convErr)
+		}
+	}
+
+	fileName := safeFilename(item.ID) + ext
+	destPath := filepath.Join(b.mediaDir, fileName)
+	if err := os.WriteFile(destPath, outBytes, 0600); err != nil {
+		log.Printf("whatsapp: write media %s: %v", destPath, err)
+		return
+	}
+
+	_ = b.db.SetMessageMediaPath("whatsapp", item.ID, destPath)
+	if b.cb.OnMediaReady != nil {
+		b.cb.OnMediaReady(item.ChatID, item.ID, destPath, item.MediaType)
+	}
+}
+
 func (b *Bridge) SendText(chatID, text string) (storage.Message, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -264,7 +573,7 @@ func (b *Bridge) SendText(chatID, text string) (storage.Message, error) {
 
 	msg := storage.Message{
 		ID:         msgID,
-		ChatID:     jid.String(),
+		ChatID:     b.canonicalJID(jid).String(),
 		Network:    "whatsapp",
 		SenderID:   "me",
 		SenderName: "You",
@@ -272,7 +581,7 @@ func (b *Bridge) SendText(chatID, text string) (storage.Message, error) {
 		Timestamp:  ts,
 		IsFromMe:   true,
 	}
-	_, _ = b.db.InsertMessage(msg, false)
+	_, _ = b.db.InsertMessage(msg, nil, false)
 	return msg, nil
 }
 
@@ -286,11 +595,10 @@ func (b *Bridge) Disconnect() {
 }
 
 func (b *Bridge) handleEvent(raw any) {
-	// Zero-allocation noise filtering: ignore Presence, ChatPresence (typing),
-	// Receipts, AppState, etc. before decoding or touching SQLite.
 	switch e := raw.(type) {
 	case *events.Connected:
 		b.setStatus("connected")
+		go b.SyncAll(false)
 
 	case *events.Disconnected:
 		b.mu.RLock()
@@ -308,6 +616,29 @@ func (b *Bridge) handleEvent(raw any) {
 			}
 		}()
 
+	case *events.Contact:
+		b.handleContactEvent(e)
+
+	case *events.PushName:
+		b.handlePushNameEvent(e)
+
+	case *events.Archive:
+		b.handleArchiveEvent(e)
+
+	case *events.AppStateSyncComplete:
+		if e.Name == appstate.WAPatchCriticalUnblockLow || e.Name == appstate.WAPatchRegular {
+			go func() {
+				b.syncContactsFromStore()
+				b.refreshAllChatTitlesAndAvatars()
+				if b.cb.OnContactsUpdated != nil {
+					b.cb.OnContactsUpdated()
+				}
+				if b.cb.OnChatsUpdated != nil {
+					b.cb.OnChatsUpdated()
+				}
+			}()
+		}
+
 	case *events.Message:
 		b.handleMessage(e)
 
@@ -316,22 +647,98 @@ func (b *Bridge) handleEvent(raw any) {
 	}
 }
 
+func (b *Bridge) handleContactEvent(evt *events.Contact) {
+	if evt == nil {
+		return
+	}
+	canonJID := b.canonicalJID(evt.JID)
+	fullName := ""
+	if evt.Action != nil {
+		fullName = strings.TrimSpace(evt.Action.GetFullName())
+		if fullName == "" {
+			fullName = strings.TrimSpace(evt.Action.GetFirstName())
+		}
+	}
+	phone := ""
+	if canonJID.Server == types.DefaultUserServer && canonJID.User != "" {
+		phone = "+" + canonJID.User
+	}
+	_ = b.db.UpsertContact(canonJID.String(), "whatsapp", phone, fullName, "")
+	if fullName != "" {
+		_ = b.db.SetChatTitle(canonJID.String(), fullName)
+		_ = b.db.SetChatTitle(evt.JID.String(), fullName)
+		_ = b.db.UpdateSenderNames(canonJID.String(), fullName)
+		_ = b.db.UpdateSenderNames(evt.JID.String(), fullName)
+	}
+	if b.cb.OnContactsUpdated != nil {
+		b.cb.OnContactsUpdated()
+	}
+	if b.cb.OnChatsUpdated != nil {
+		b.cb.OnChatsUpdated()
+	}
+}
+
+func (b *Bridge) handlePushNameEvent(evt *events.PushName) {
+	if evt == nil || strings.TrimSpace(evt.NewPushName) == "" {
+		return
+	}
+	canonJID := b.canonicalJID(evt.JID)
+	phone := ""
+	if canonJID.Server == types.DefaultUserServer && canonJID.User != "" {
+		phone = "+" + canonJID.User
+	}
+	_ = b.db.UpsertContact(canonJID.String(), "whatsapp", phone, "", evt.NewPushName)
+	// Only overwrite chat title if it does not already have a saved full contact name.
+	resolved := b.resolveChatTitle(canonJID, evt.NewPushName)
+	if resolved != "" {
+		_ = b.db.SetChatTitle(canonJID.String(), resolved)
+	}
+	if b.cb.OnChatsUpdated != nil {
+		b.cb.OnChatsUpdated()
+	}
+}
+
+func (b *Bridge) handleArchiveEvent(evt *events.Archive) {
+	if evt == nil || evt.Action == nil {
+		return
+	}
+	archived := evt.Action.GetArchived()
+	canonJID := b.canonicalJID(evt.JID)
+
+	// Ensure archived chat exists in chats table even if no messages were synced yet
+	title := b.resolveChatTitle(canonJID, "")
+	_ = b.db.UpsertChat(storage.Chat{
+		ID:         canonJID.String(),
+		Network:    "whatsapp",
+		Title:      title,
+		IsGroup:    canonJID.Server == types.GroupServer,
+		IsArchived: archived,
+	})
+	_ = b.db.SetChatArchived(canonJID.String(), archived)
+	_ = b.db.SetChatArchived(evt.JID.String(), archived)
+
+	if b.cb.OnChatsUpdated != nil {
+		b.cb.OnChatsUpdated()
+	}
+}
+
 func (b *Bridge) handleMessage(evt *events.Message) {
 	if evt == nil || evt.Message == nil {
 		return
 	}
-	chatID := evt.Info.Chat.String()
-	// Filter WhatsApp Status/Stories broadcasts so they never wake UI or pollute chats.
-	if chatID == "" || chatID == "status@broadcast" {
+	chatJID := b.canonicalJID(evt.Info.Chat)
+	chatID := chatJID.String()
+	if chatID == "" || chatID == "status@broadcast" || chatJID.Server == types.BroadcastServer {
 		return
 	}
 
-	body := extractText(evt.Message)
-	if body == "" {
+	unwrapped := unwrapMessage(evt.Message)
+	info := extractMessageInfo(unwrapped)
+	if info.Body == "" && info.MediaType == "" {
 		return
 	}
 
-	title := b.resolveChatTitle(evt.Info.Chat, evt.Info.PushName)
+	title := b.resolveChatTitle(chatJID, evt.Info.PushName)
 	_ = b.db.UpsertChat(storage.Chat{
 		ID:      chatID,
 		Network: "whatsapp",
@@ -339,11 +746,16 @@ func (b *Bridge) handleMessage(evt *events.Message) {
 		IsGroup: evt.Info.IsGroup,
 	})
 
+	senderJID := b.canonicalJID(evt.Info.Sender)
 	senderName := evt.Info.PushName
 	if evt.Info.IsFromMe {
 		senderName = "You"
-	} else if senderName == "" {
-		senderName = b.resolveContactName(evt.Info.Sender)
+	} else {
+		if resolved := b.resolveContactName(senderJID); resolved != "" && resolved != senderJID.User {
+			senderName = resolved
+		} else if senderName == "" {
+			senderName = "+" + senderJID.User
+		}
 	}
 
 	ts := evt.Info.Timestamp.Unix()
@@ -351,30 +763,53 @@ func (b *Bridge) handleMessage(evt *events.Message) {
 		ts = time.Now().Unix()
 	}
 
-	msg := storage.Message{
-		ID:         evt.Info.ID,
-		ChatID:     chatID,
-		Network:    "whatsapp",
-		SenderID:   evt.Info.Sender.String(),
-		SenderName: senderName,
-		Body:       body,
-		Timestamp:  ts,
-		IsFromMe:   evt.Info.IsFromMe,
+	var protoBytes []byte
+	if info.MediaType != "" {
+		protoBytes, _ = proto.Marshal(unwrapped)
 	}
 
-	inserted, err := b.db.InsertMessage(msg, true)
+	msg := storage.Message{
+		ID:            evt.Info.ID,
+		ChatID:        chatID,
+		Network:       "whatsapp",
+		SenderID:      senderJID.String(),
+		SenderName:    senderName,
+		Body:          info.Body,
+		Timestamp:     ts,
+		IsFromMe:      evt.Info.IsFromMe,
+		MediaType:     info.MediaType,
+		MediaMime:     info.MediaMime,
+		MediaDuration: info.MediaDuration,
+		MediaFilename: info.MediaFilename,
+		HasMediaProto: len(protoBytes) > 0,
+	}
+
+	inserted, err := b.db.InsertMessage(msg, protoBytes, true)
 	if err != nil || !inserted {
 		return
+	}
+
+	go b.EnsureAvatar(chatID)
+
+	// Automatically download incoming media (stickers, voice notes, photos, videos)
+	if len(protoBytes) > 0 {
+		go b.downloadMediaItem(storage.PendingMedia{
+			ID:        msg.ID,
+			ChatID:    msg.ChatID,
+			Network:   "whatsapp",
+			MediaType: msg.MediaType,
+			MediaMime: msg.MediaMime,
+			Filename:  msg.MediaFilename,
+			Proto:     protoBytes,
+		})
 	}
 
 	if b.cb.OnNewMessage != nil {
 		b.cb.OnNewMessage(msg, title)
 	}
 
-	// If the Swift AppKit UI is completely quit (LaunchAgent 24/7 mode),
-	// fire a native macOS notification directly so no message is missed.
 	if !msg.IsFromMe && b.cb.HasActiveUI != nil && !b.cb.HasActiveUI() {
-		go postFallbackNotification(title, senderName, body, evt.Info.IsGroup)
+		go postFallbackNotification(title, senderName, msg.Body, evt.Info.IsGroup)
 	}
 }
 
@@ -389,69 +824,104 @@ func (b *Bridge) handleHistorySync(evt *events.HistorySync) {
 		return
 	}
 
+	// Sync any contacts we already have so history sync resolves names accurately.
+	b.syncContactsFromStore()
+
 	changed := false
 	for _, conv := range evt.Data.GetConversations() {
-		chatID := conv.GetID()
-		if chatID == "" || chatID == "status@broadcast" {
+		rawChatID := conv.GetID()
+		if rawChatID == "" || rawChatID == "status@broadcast" {
 			continue
 		}
-		chatJID, err := types.ParseJID(chatID)
-		if err != nil {
+		rawJID, err := types.ParseJID(rawChatID)
+		if err != nil || rawJID.Server == types.BroadcastServer {
 			continue
 		}
+		chatJID := b.canonicalJID(rawJID)
+		chatID := chatJID.String()
+
 		title := strings.TrimSpace(conv.GetName())
-		if title == "" {
+		if title == "" || strings.Contains(title, "@") {
 			title = b.resolveChatTitle(chatJID, "")
 		}
 		isGroup := chatJID.Server == types.GroupServer
+		isArchived := conv.GetArchived()
+		convTS := int64(conv.GetConversationTimestamp())
+
 		_ = b.db.UpsertChat(storage.Chat{
-			ID:      chatID,
-			Network: "whatsapp",
-			Title:   title,
-			IsGroup: isGroup,
+			ID:            chatID,
+			Network:       "whatsapp",
+			Title:         title,
+			IsGroup:       isGroup,
+			IsArchived:    isArchived,
+			LastTimestamp: convTS,
+			UnreadCount:   int(conv.GetUnreadCount()),
 		})
+		if isArchived {
+			_ = b.db.SetChatArchived(chatID, true)
+		}
+		changed = true
 
 		for _, hm := range conv.GetMessages() {
 			wm := hm.GetMessage()
 			if wm == nil {
 				continue
 			}
-			parsed, err := cli.ParseWebMessage(chatJID, wm)
+			parsed, err := cli.ParseWebMessage(rawJID, wm)
 			if err != nil || parsed == nil || parsed.Message == nil {
 				continue
 			}
-			body := extractText(parsed.Message)
-			if body == "" {
+			unwrapped := unwrapMessage(parsed.Message)
+			info := extractMessageInfo(unwrapped)
+			if info.Body == "" && info.MediaType == "" {
 				continue
 			}
+
 			ts := parsed.Info.Timestamp.Unix()
 			if ts <= 0 {
 				ts = int64(wm.GetMessageTimestamp())
 			}
+			senderJID := b.canonicalJID(parsed.Info.Sender)
 			senderName := parsed.Info.PushName
 			if parsed.Info.IsFromMe {
 				senderName = "You"
+			} else if resolved := b.resolveContactName(senderJID); resolved != "" && resolved != senderJID.User {
+				senderName = resolved
 			} else if senderName == "" {
-				senderName = parsed.Info.Sender.User
+				senderName = "+" + senderJID.User
 			}
+
 			msgID := parsed.Info.ID
 			if msgID == "" {
 				continue
 			}
+
+			var protoBytes []byte
+			if info.MediaType != "" {
+				protoBytes, _ = proto.Marshal(unwrapped)
+			}
+
 			inserted, _ := b.db.InsertMessage(storage.Message{
-				ID:         msgID,
-				ChatID:     chatID,
-				Network:    "whatsapp",
-				SenderID:   parsed.Info.Sender.String(),
-				SenderName: senderName,
-				Body:       body,
-				Timestamp:  ts,
-				IsFromMe:   parsed.Info.IsFromMe,
-			}, false)
+				ID:            msgID,
+				ChatID:        chatID,
+				Network:       "whatsapp",
+				SenderID:      senderJID.String(),
+				SenderName:    senderName,
+				Body:          info.Body,
+				Timestamp:     ts,
+				IsFromMe:      parsed.Info.IsFromMe,
+				MediaType:     info.MediaType,
+				MediaMime:     info.MediaMime,
+				MediaDuration: info.MediaDuration,
+				MediaFilename: info.MediaFilename,
+				HasMediaProto: len(protoBytes) > 0,
+			}, protoBytes, false)
 			if inserted {
 				changed = true
 			}
 		}
+
+		go b.EnsureAvatar(chatID)
 	}
 
 	if changed && b.cb.OnChatsUpdated != nil {
@@ -459,14 +929,37 @@ func (b *Bridge) handleHistorySync(evt *events.HistorySync) {
 	}
 }
 
+// canonicalJID resolves WhatsApp LID JIDs (@lid) to their phone-number JID (@s.whatsapp.net)
+// when known, preventing split chats and missing contact names.
+func (b *Bridge) canonicalJID(jid types.JID) types.JID {
+	jid = jid.ToNonAD()
+	if jid.Server != types.HiddenUserServer {
+		return jid
+	}
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil || cli.Store == nil || cli.Store.LIDs == nil {
+		return jid
+	}
+	ctx, cancel := context.WithTimeout(b.ctx, 2*time.Second)
+	pn, err := cli.Store.LIDs.GetPNForLID(ctx, jid)
+	cancel()
+	if err == nil && !pn.IsEmpty() {
+		return pn.ToNonAD()
+	}
+	return jid
+}
+
 func (b *Bridge) resolveChatTitle(chatJID types.JID, pushName string) string {
+	chatJID = b.canonicalJID(chatJID)
 	b.mu.RLock()
 	cli := b.client
 	b.mu.RUnlock()
 
 	if cli != nil {
 		if chatJID.Server == types.GroupServer {
-			ctx, cancel := context.WithTimeout(b.ctx, 3*time.Second)
+			ctx, cancel := context.WithTimeout(b.ctx, 4*time.Second)
 			info, err := cli.GetGroupInfo(ctx, chatJID)
 			cancel()
 			if err == nil && info != nil && strings.TrimSpace(info.Name) != "" {
@@ -488,70 +981,191 @@ func (b *Bridge) resolveChatTitle(chatJID types.JID, pushName string) string {
 }
 
 func (b *Bridge) resolveContactName(jid types.JID) string {
+	jid = jid.ToNonAD()
 	b.mu.RLock()
 	cli := b.client
 	b.mu.RUnlock()
 	if cli == nil || cli.Store == nil || cli.Store.Contacts == nil {
 		return jid.User
 	}
-	ctx, cancel := context.WithTimeout(b.ctx, 2*time.Second)
-	info, err := cli.Store.Contacts.GetContact(ctx, jid)
-	cancel()
-	if err == nil && info.Found {
-		if info.FullName != "" {
-			return info.FullName
+
+	candidates := []types.JID{jid}
+	if cli.Store.LIDs != nil {
+		ctx, cancel := context.WithTimeout(b.ctx, 2*time.Second)
+		if jid.Server == types.HiddenUserServer {
+			if pn, err := cli.Store.LIDs.GetPNForLID(ctx, jid); err == nil && !pn.IsEmpty() {
+				candidates = append([]types.JID{pn.ToNonAD()}, candidates...)
+			}
+		} else if jid.Server == types.DefaultUserServer {
+			if lid, err := cli.Store.LIDs.GetLIDForPN(ctx, jid); err == nil && !lid.IsEmpty() {
+				candidates = append(candidates, lid.ToNonAD())
+			}
 		}
-		if info.FirstName != "" {
-			return info.FirstName
-		}
-		if info.BusinessName != "" {
-			return info.BusinessName
-		}
-		if info.PushName != "" {
-			return info.PushName
+		cancel()
+	}
+
+	for _, cand := range candidates {
+		ctx, cancel := context.WithTimeout(b.ctx, 2*time.Second)
+		info, err := cli.Store.Contacts.GetContact(ctx, cand)
+		cancel()
+		if err == nil && info.Found {
+			if name := bestContactName(info); name != "" {
+				return name
+			}
+			if strings.TrimSpace(info.PushName) != "" {
+				return strings.TrimSpace(info.PushName)
+			}
 		}
 	}
 	return jid.User
 }
 
-func extractText(msg *waE2E.Message) string {
-	if msg == nil {
-		return ""
-	}
-	if s := msg.GetConversation(); s != "" {
+func bestContactName(info types.ContactInfo) string {
+	if s := strings.TrimSpace(info.FullName); s != "" {
 		return s
 	}
-	if ext := msg.GetExtendedTextMessage(); ext != nil && ext.GetText() != "" {
-		return ext.GetText()
+	if s := strings.TrimSpace(info.FirstName); s != "" {
+		return s
 	}
-	if img := msg.GetImageMessage(); img != nil {
-		if c := img.GetCaption(); c != "" {
-			return "[Photo] " + c
-		}
-		return "[Photo]"
-	}
-	if vid := msg.GetVideoMessage(); vid != nil {
-		if c := vid.GetCaption(); c != "" {
-			return "[Video] " + c
-		}
-		return "[Video]"
-	}
-	if aud := msg.GetAudioMessage(); aud != nil {
-		if aud.GetPTT() {
-			return "[Voice Note]"
-		}
-		return "[Audio]"
-	}
-	if doc := msg.GetDocumentMessage(); doc != nil {
-		if fn := doc.GetFileName(); fn != "" {
-			return "[File: " + fn + "]"
-		}
-		return "[File]"
-	}
-	if msg.GetStickerMessage() != nil {
-		return "[Sticker]"
+	if s := strings.TrimSpace(info.BusinessName); s != "" {
+		return s
 	}
 	return ""
+}
+
+// unwrapMessage extracts inner messages from disappearing/ephemeral/view-once wrappers.
+func unwrapMessage(msg *waE2E.Message) *waE2E.Message {
+	for i := 0; i < 4 && msg != nil; i++ {
+		switch {
+		case msg.GetEphemeralMessage() != nil && msg.GetEphemeralMessage().GetMessage() != nil:
+			msg = msg.GetEphemeralMessage().GetMessage()
+		case msg.GetViewOnceMessage() != nil && msg.GetViewOnceMessage().GetMessage() != nil:
+			msg = msg.GetViewOnceMessage().GetMessage()
+		case msg.GetViewOnceMessageV2() != nil && msg.GetViewOnceMessageV2().GetMessage() != nil:
+			msg = msg.GetViewOnceMessageV2().GetMessage()
+		case msg.GetDocumentWithCaptionMessage() != nil && msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
+			msg = msg.GetDocumentWithCaptionMessage().GetMessage()
+		default:
+			return msg
+		}
+	}
+	return msg
+}
+
+type extractedMsg struct {
+	Body          string
+	MediaType     string
+	MediaMime     string
+	MediaDuration int
+	MediaFilename string
+}
+
+func extractMessageInfo(msg *waE2E.Message) extractedMsg {
+	if msg == nil {
+		return extractedMsg{}
+	}
+	if s := msg.GetConversation(); s != "" {
+		return extractedMsg{Body: s}
+	}
+	if ext := msg.GetExtendedTextMessage(); ext != nil && ext.GetText() != "" {
+		return extractedMsg{Body: ext.GetText()}
+	}
+	if img := msg.GetImageMessage(); img != nil {
+		body := strings.TrimSpace(img.GetCaption())
+		if body == "" {
+			body = "Photo"
+		}
+		return extractedMsg{
+			Body:      body,
+			MediaType: "image",
+			MediaMime: img.GetMimetype(),
+		}
+	}
+	if vid := msg.GetVideoMessage(); vid != nil {
+		body := strings.TrimSpace(vid.GetCaption())
+		if body == "" {
+			body = "Video"
+		}
+		return extractedMsg{
+			Body:          body,
+			MediaType:     "video",
+			MediaMime:     vid.GetMimetype(),
+			MediaDuration: int(vid.GetSeconds()),
+		}
+	}
+	if aud := msg.GetAudioMessage(); aud != nil {
+		label := "Audio"
+		if aud.GetPTT() {
+			label = "Voice Note"
+		}
+		return extractedMsg{
+			Body:          label,
+			MediaType:     "audio",
+			MediaMime:     aud.GetMimetype(),
+			MediaDuration: int(aud.GetSeconds()),
+		}
+	}
+	if st := msg.GetStickerMessage(); st != nil {
+		return extractedMsg{
+			Body:      "Sticker",
+			MediaType: "sticker",
+			MediaMime: st.GetMimetype(),
+		}
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		fn := strings.TrimSpace(doc.GetFileName())
+		if fn == "" {
+			fn = "Document"
+		}
+		return extractedMsg{
+			Body:          fn,
+			MediaType:     "document",
+			MediaMime:     doc.GetMimetype(),
+			MediaFilename: fn,
+		}
+	}
+	return extractedMsg{}
+}
+
+func safeFilename(id string) string {
+	h := sha1.Sum([]byte(id))
+	return hex.EncodeToString(h[:])
+}
+
+func extForMedia(mediaType, mime, origName string) string {
+	if origName != "" {
+		if ext := filepath.Ext(origName); ext != "" && len(ext) <= 10 {
+			return ext
+		}
+	}
+	m := strings.ToLower(mime)
+	switch mediaType {
+	case "image":
+		if strings.Contains(m, "png") {
+			return ".png"
+		}
+		if strings.Contains(m, "webp") {
+			return ".webp"
+		}
+		return ".jpg"
+	case "sticker":
+		return ".webp"
+	case "video":
+		return ".mp4"
+	case "audio":
+		if strings.Contains(m, "mpeg") || strings.Contains(m, "mp3") {
+			return ".mp3"
+		}
+		if strings.Contains(m, "mp4") || strings.Contains(m, "m4a") || strings.Contains(m, "aac") {
+			return ".m4a"
+		}
+		return ".ogg"
+	default:
+		if strings.Contains(m, "pdf") {
+			return ".pdf"
+		}
+		return ".bin"
+	}
 }
 
 func escapeAppleScript(s string) string {
