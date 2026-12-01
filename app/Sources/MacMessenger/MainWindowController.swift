@@ -36,7 +36,7 @@ enum NetworkFilter: Int {
     case telegram = 2
 }
 
-final class MainWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     private let ipc: IPCClient
 
     private let splitView = NSSplitView()
@@ -56,6 +56,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
     private let threadAvatar = NSImageView()
     private let threadNetworkBadge = NSTextField(labelWithString: "")
     private let threadHeaderLabel = NSTextField(labelWithString: "Select a conversation")
+    private let muteToggleButton = NSButton(title: "Mute", target: nil, action: nil)
     private let archiveToggleButton = NSButton(title: "Archive", target: nil, action: nil)
     private let messageTable = NSTableView()
     private let messageScroll = NSScrollView()
@@ -95,8 +96,15 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         return df
     }()
 
+    var onVisibilityChanged: ((Bool, String?) -> Void)?
+
     var activeChatID: String? {
         selectedChatID
+    }
+
+    var isWindowActivelyVisible: Bool {
+        guard let w = window else { return false }
+        return w.isVisible && !w.isMiniaturized && !NSApp.isHidden
     }
 
     init(ipc: IPCClient) {
@@ -112,6 +120,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         win.center()
         win.isReleasedWhenClosed = false
         super.init(window: win)
+        win.delegate = self
 
         MediaManager.shared.onAudioStateChanged = { [weak self] _ in
             DispatchQueue.main.async {
@@ -279,6 +288,13 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         threadHeaderLabel.lineBreakMode = .byTruncatingTail
         threadHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        muteToggleButton.bezelStyle = .rounded
+        muteToggleButton.controlSize = .small
+        muteToggleButton.target = self
+        muteToggleButton.action = #selector(toggleMuteSelectedChat)
+        muteToggleButton.isHidden = true
+        muteToggleButton.translatesAutoresizingMaskIntoConstraints = false
+
         archiveToggleButton.bezelStyle = .rounded
         archiveToggleButton.controlSize = .small
         archiveToggleButton.target = self
@@ -286,7 +302,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         archiveToggleButton.isHidden = true
         archiveToggleButton.translatesAutoresizingMaskIntoConstraints = false
 
-        for v in [threadAvatar, threadNetworkBadge, threadHeaderLabel, archiveToggleButton] as [NSView] {
+        for v in [threadAvatar, threadNetworkBadge, threadHeaderLabel, muteToggleButton, archiveToggleButton] as [NSView] {
             headerBar.addSubview(v)
         }
 
@@ -349,8 +365,11 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             threadNetworkBadge.heightAnchor.constraint(equalToConstant: 16),
 
             threadHeaderLabel.leadingAnchor.constraint(equalTo: threadNetworkBadge.trailingAnchor, constant: 8),
-            threadHeaderLabel.trailingAnchor.constraint(lessThanOrEqualTo: archiveToggleButton.leadingAnchor, constant: -10),
+            threadHeaderLabel.trailingAnchor.constraint(lessThanOrEqualTo: muteToggleButton.leadingAnchor, constant: -8),
             threadHeaderLabel.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+
+            muteToggleButton.trailingAnchor.constraint(equalTo: archiveToggleButton.leadingAnchor, constant: -6),
+            muteToggleButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
 
             archiveToggleButton.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor, constant: -14),
             archiveToggleButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
@@ -403,6 +422,30 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         guard let chatID = selectedChatID,
               let chat = allChats.first(where: { $0.id == chatID }) else { return }
         ipc.send(IPCRequest(cmd: "set_archived", chatID: chatID, archived: !chat.isArchived))
+    }
+
+    @objc private func toggleMuteSelectedChat() {
+        guard let chatID = selectedChatID,
+              let chat = allChats.first(where: { $0.id == chatID }) else { return }
+        ipc.send(IPCRequest(cmd: "set_muted", chatID: chatID, muted: !chat.muted))
+    }
+
+    // MARK: - NSWindowDelegate (App Nap UI Hibernation)
+
+    func windowWillClose(_ notification: Notification) {
+        onVisibilityChanged?(false, nil)
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        onVisibilityChanged?(false, nil)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        onVisibilityChanged?(true, selectedChatID)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        onVisibilityChanged?(true, selectedChatID)
     }
 
     @objc func openTelegramSetupSheet() {
@@ -542,6 +585,26 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         refreshThreadHeader()
     }
 
+    /// Delta-only chat update: O(1) patch instead of receiving/parsing 400 chats per message.
+    func applyChatDelta(_ chat: Chat) {
+        if let idx = allChats.firstIndex(where: { $0.id == chat.id }) {
+            let timestampChanged = allChats[idx].lastTimestamp != chat.lastTimestamp
+            allChats[idx] = chat
+            if timestampChanged {
+                allChats.sort { $0.lastTimestamp > $1.lastTimestamp }
+            }
+        } else {
+            allChats.append(chat)
+            allChats.sort { $0.lastTimestamp > $1.lastTimestamp }
+        }
+        if isWindowActivelyVisible {
+            applySidebarFilter()
+            if selectedChatID == chat.id {
+                refreshThreadHeader()
+            }
+        }
+    }
+
     func updateContacts(_ contacts: [ContactItem]) {
         allContacts = contacts
         applySidebarFilter()
@@ -596,6 +659,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         refreshThreadHeader(fallbackTitle: fallbackTitle)
         composeField.isEnabled = true
         sendButton.isEnabled = true
+        onVisibilityChanged?(isWindowActivelyVisible, chatID)
         ipc.send(IPCRequest(cmd: "get_messages", chatID: chatID, limit: 150))
         ipc.send(IPCRequest(cmd: "mark_read", chatID: chatID))
     }
@@ -605,6 +669,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
             threadAvatar.image = nil
             threadNetworkBadge.isHidden = true
             threadHeaderLabel.stringValue = "Select a conversation"
+            muteToggleButton.isHidden = true
             archiveToggleButton.isHidden = true
             return
         }
@@ -613,14 +678,17 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         threadNetworkBadge.isHidden = false
 
         if let chat = allChats.first(where: { $0.id == chatID }) {
-            threadHeaderLabel.stringValue = chat.title
+            threadHeaderLabel.stringValue = chat.muted ? "\(chat.title) 🔇" : chat.title
             threadAvatar.image = MediaManager.shared.cachedImage(atPath: chat.avatarPath, maxDimension: 64)
                 ?? MediaManager.shared.initialsAvatar(title: chat.title, size: 32)
+            muteToggleButton.title = chat.muted ? "Unmute" : "Mute"
+            muteToggleButton.isHidden = false
             archiveToggleButton.title = chat.isArchived ? "Unarchive" : "Archive"
             archiveToggleButton.isHidden = false
         } else if let fallback = fallbackTitle {
             threadHeaderLabel.stringValue = fallback
             threadAvatar.image = MediaManager.shared.initialsAvatar(title: fallback, size: 32)
+            muteToggleButton.isHidden = true
             archiveToggleButton.isHidden = true
         }
     }
@@ -776,7 +844,7 @@ final class MainWindowController: NSWindowController, NSTableViewDataSource, NST
         let avatar = makeAvatarView(path: chat.avatarPath, title: chat.title, size: 38)
         let badge = makeNetworkPill(network: chat.network)
 
-        let title = NSTextField(labelWithString: chat.title)
+        let title = NSTextField(labelWithString: chat.muted ? "\(chat.title) 🔇" : chat.title)
         title.font = NSFont.systemFont(ofSize: 13, weight: chat.unreadCount > 0 ? .bold : .medium)
         title.lineBreakMode = .byTruncatingTail
 

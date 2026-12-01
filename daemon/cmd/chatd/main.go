@@ -65,28 +65,81 @@ func main() {
 	var wa *whatsapp.Bridge
 	var tgBridge *telegram.Bridge
 
-	broadcastChats := func() {
-		if server == nil {
+	// Full snapshot broadcast (used ONLY on full syncs, and ONLY to visible windows).
+	broadcastChatsSnapshot := func() {
+		if server == nil || server.VisibleClientCount() == 0 {
 			return
 		}
 		if chats, err := db.ListChats(400); err == nil {
-			server.Broadcast(ipc.Event{Type: "chats", Chats: chats})
+			server.BroadcastToVisible(ipc.Event{Type: "chats", Chats: chats})
 		}
 	}
 
-	broadcastContacts := func() {
-		if server == nil {
+	// Single-row delta broadcast: O(1) SQLite PK lookup, zero work if UI is hidden in App Nap!
+	broadcastChatDelta := func(chatID string) {
+		if server == nil || chatID == "" || server.VisibleClientCount() == 0 {
+			return
+		}
+		if chat, err := db.GetChat(chatID); err == nil && chat != nil {
+			server.BroadcastToVisible(ipc.Event{
+				Type:    "chat_updated",
+				Network: chat.Network,
+				ChatID:  chat.ID,
+				Chat:    chat,
+			})
+		}
+	}
+
+	broadcastContactsSnapshot := func() {
+		if server == nil || server.VisibleClientCount() == 0 {
 			return
 		}
 		if contacts, err := db.ListContacts(1000); err == nil {
-			server.Broadcast(ipc.Event{Type: "contacts", Contacts: contacts})
+			server.BroadcastToVisible(ipc.Event{Type: "contacts", Contacts: contacts})
 		}
+	}
+
+	// Unified incoming message router respecting App Nap hibernation & mute filtering.
+	handleIncomingForIPC := func(network string, msg storage.Message, chatTitle string, muted bool) {
+		if server == nil {
+			return
+		}
+		// 1. If a visible UI window is open, send a 1-row chat delta + message only to the active thread.
+		if server.VisibleClientCount() > 0 {
+			broadcastChatDelta(msg.ChatID)
+			server.BroadcastToChat(msg.ChatID, ipc.Event{
+				Type:     "new_message",
+				Network:  network,
+				ChatID:   msg.ChatID,
+				ChatName: chatTitle,
+				Message:  msg,
+			})
+		}
+
+		// 2. Notification path: NEVER wake a hidden UI for muted chats or own messages.
+		if muted || msg.IsFromMe {
+			return
+		}
+		// If the user is already staring at this exact chat in a visible window, skip notification.
+		if server.IsChatOpenInVisibleUI(msg.ChatID) {
+			return
+		}
+		// Send tiny notification-only packet so hidden AppKit posts a banner without touching NSTableView.
+		server.Broadcast(ipc.Event{
+			Type:       "notify",
+			Network:    network,
+			ChatID:     msg.ChatID,
+			ChatName:   chatTitle,
+			SenderName: msg.SenderName,
+			Body:       msg.Body,
+			MsgID:      msg.ID,
+		})
 	}
 
 	waCB := whatsapp.Callbacks{
 		OnStatus: func(status string) {
 			if server != nil {
-				server.Broadcast(ipc.Event{Type: "status", Network: "whatsapp", Status: status})
+				server.BroadcastToVisible(ipc.Event{Type: "status", Network: "whatsapp", Status: status})
 			}
 		},
 		OnQR: func(code string) {
@@ -94,23 +147,15 @@ func main() {
 				server.Broadcast(ipc.Event{Type: "qr", Network: "whatsapp", Code: code})
 			}
 		},
-		OnNewMessage: func(msg storage.Message, chatTitle string) {
-			if server != nil {
-				server.Broadcast(ipc.Event{
-					Type:     "new_message",
-					Network:  "whatsapp",
-					ChatID:   msg.ChatID,
-					ChatName: chatTitle,
-					Message:  msg,
-				})
-				broadcastChats()
-			}
+		OnNewMessage: func(msg storage.Message, chatTitle string, muted bool) {
+			handleIncomingForIPC("whatsapp", msg, chatTitle, muted)
 		},
-		OnChatsUpdated:    broadcastChats,
-		OnContactsUpdated: broadcastContacts,
+		OnChatDelta:       broadcastChatDelta,
+		OnChatsUpdated:    broadcastChatsSnapshot,
+		OnContactsUpdated: broadcastContactsSnapshot,
 		OnMediaReady: func(chatID, msgID, mediaPath, mediaType string) {
 			if server != nil {
-				server.Broadcast(ipc.Event{
+				server.BroadcastToChat(chatID, ipc.Event{
 					Type:      "media_ready",
 					Network:   "whatsapp",
 					ChatID:    chatID,
@@ -122,7 +167,7 @@ func main() {
 		},
 		OnAvatarReady: func(jid, avatarPath string) {
 			if server != nil {
-				server.Broadcast(ipc.Event{
+				server.BroadcastToVisible(ipc.Event{
 					Type:       "avatar_ready",
 					Network:    "whatsapp",
 					ChatID:     jid,
@@ -133,12 +178,19 @@ func main() {
 		HasActiveUI: func() bool {
 			return server != nil && server.ClientCount() > 0
 		},
+		IsChatOpenInUI: func(chatID string) bool {
+			return server != nil && server.IsChatOpenInVisibleUI(chatID)
+		},
 	}
 
 	tgCB := telegram.Callbacks{
 		OnStatus: func(status string) {
 			if server != nil {
-				server.Broadcast(ipc.Event{Type: "tg_status", Network: "telegram", Status: status})
+				if status == "password_required" || status == "qr_required" {
+					server.Broadcast(ipc.Event{Type: "tg_status", Network: "telegram", Status: status})
+				} else {
+					server.BroadcastToVisible(ipc.Event{Type: "tg_status", Network: "telegram", Status: status})
+				}
 			}
 		},
 		OnQR: func(code string) {
@@ -148,34 +200,26 @@ func main() {
 		},
 		OnError: func(errMsg string) {
 			if server != nil {
-				server.Broadcast(ipc.Event{Type: "tg_error", Network: "telegram", Error: errMsg})
+				server.BroadcastToVisible(ipc.Event{Type: "tg_error", Network: "telegram", Error: errMsg})
 			}
 		},
-		OnNewMessage: func(msg storage.Message, chatTitle string) {
-			if server != nil {
-				server.Broadcast(ipc.Event{
-					Type:     "new_message",
-					Network:  "telegram",
-					ChatID:   msg.ChatID,
-					ChatName: chatTitle,
-					Message:  msg,
-				})
-				broadcastChats()
-			}
+		OnNewMessage: func(msg storage.Message, chatTitle string, muted bool) {
+			handleIncomingForIPC("telegram", msg, chatTitle, muted)
 		},
+		OnChatDelta: broadcastChatDelta,
 		OnMessagesSynced: func(chatID string) {
-			if server != nil {
+			if server != nil && server.IsChatOpenInVisibleUI(chatID) {
 				if msgs, err := db.ListMessages(chatID, 150); err == nil {
-					server.Broadcast(ipc.Event{Type: "messages", Network: "telegram", ChatID: chatID, Messages: msgs})
+					server.BroadcastToChat(chatID, ipc.Event{Type: "messages", Network: "telegram", ChatID: chatID, Messages: msgs})
 				}
-				broadcastChats()
+				broadcastChatDelta(chatID)
 			}
 		},
-		OnChatsUpdated:    broadcastChats,
-		OnContactsUpdated: broadcastContacts,
+		OnChatsUpdated:    broadcastChatsSnapshot,
+		OnContactsUpdated: broadcastContactsSnapshot,
 		OnMediaReady: func(chatID, msgID, mediaPath, mediaType string) {
 			if server != nil {
-				server.Broadcast(ipc.Event{
+				server.BroadcastToChat(chatID, ipc.Event{
 					Type:      "media_ready",
 					Network:   "telegram",
 					ChatID:    chatID,
@@ -187,7 +231,7 @@ func main() {
 		},
 		OnAvatarReady: func(chatID, avatarPath string) {
 			if server != nil {
-				server.Broadcast(ipc.Event{
+				server.BroadcastToVisible(ipc.Event{
 					Type:       "avatar_ready",
 					Network:    "telegram",
 					ChatID:     chatID,
@@ -198,6 +242,9 @@ func main() {
 		HasActiveUI: func() bool {
 			return server != nil && server.ClientCount() > 0
 		},
+		IsChatOpenInUI: func(chatID string) bool {
+			return server != nil && server.IsChatOpenInVisibleUI(chatID)
+		},
 	}
 
 	wa, err = whatsapp.NewBridge(ctx, dir, db, waCB)
@@ -206,7 +253,7 @@ func main() {
 	}
 	tgBridge = telegram.NewBridge(ctx, dir, db, tgCB)
 
-	onConnect := func(c *ipc.ClientConn) {
+	sendStatusSnapshot := func(c *ipc.ClientConn) {
 		waStatus, waQR := wa.Status()
 		_ = c.Send(ipc.Event{Type: "status", Network: "whatsapp", Status: waStatus})
 		if waQR != "" {
@@ -225,7 +272,10 @@ func main() {
 		if tgQR != "" {
 			_ = c.Send(ipc.Event{Type: "tg_qr", Network: "telegram", Code: tgQR})
 		}
+	}
 
+	onConnect := func(c *ipc.ClientConn) {
+		sendStatusSnapshot(c)
 		if chats, err := db.ListChats(400); err == nil {
 			_ = c.Send(ipc.Event{Type: "chats", Chats: chats})
 		}
@@ -236,6 +286,27 @@ func main() {
 
 	onRequest := func(c *ipc.ClientConn, req ipc.Request) {
 		switch req.Cmd {
+		case "set_ui_state":
+			visible := true
+			if req.UIVisible != nil {
+				visible = *req.UIVisible
+			}
+			wasVisible := c.IsUIVisible()
+			c.SetUIState(visible, req.ActiveChatID)
+
+			// When waking back up from App Nap, push a fresh snapshot immediately.
+			if visible && !wasVisible {
+				sendStatusSnapshot(c)
+				if chats, err := db.ListChats(400); err == nil {
+					_ = c.Send(ipc.Event{Type: "chats", Chats: chats})
+				}
+				if req.ActiveChatID != "" {
+					if msgs, err := db.ListMessages(req.ActiveChatID, 150); err == nil {
+						_ = c.Send(ipc.Event{Type: "messages", ChatID: req.ActiveChatID, Messages: msgs})
+					}
+				}
+			}
+
 		case "list_chats":
 			chats, err := db.ListChats(req.Limit)
 			if err != nil {
@@ -253,6 +324,7 @@ func main() {
 			_ = c.Send(ipc.Event{Type: "contacts", Contacts: contacts})
 
 		case "get_messages":
+			c.SetUIState(c.IsUIVisible(), req.ChatID)
 			msgs, err := db.ListMessages(req.ChatID, req.Limit)
 			if err != nil {
 				_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
@@ -293,7 +365,7 @@ func main() {
 				} else {
 					go wa.EnsureAvatar(req.ChatID)
 				}
-				broadcastChats()
+				broadcastChatDelta(req.ChatID)
 			}
 
 		case "set_archived":
@@ -301,11 +373,28 @@ func main() {
 				if isTelegramChat(req.ChatID) {
 					go func() {
 						tgBridge.SetArchived(req.ChatID, req.Archived)
-						broadcastChats()
+						broadcastChatDelta(req.ChatID)
 					}()
 				} else {
 					_ = db.SetChatArchived(req.ChatID, req.Archived)
-					broadcastChats()
+					broadcastChatDelta(req.ChatID)
+				}
+			}
+
+		case "set_muted":
+			if req.ChatID != "" {
+				if isTelegramChat(req.ChatID) {
+					go func() {
+						tgBridge.SetMuted(req.ChatID, req.Muted)
+						broadcastChatDelta(req.ChatID)
+					}()
+				} else {
+					muteUntil := int64(0)
+					if req.Muted {
+						muteUntil = -1
+					}
+					_ = db.SetChatMute(req.ChatID, req.Muted, muteUntil)
+					broadcastChatDelta(req.ChatID)
 				}
 			}
 
@@ -315,7 +404,7 @@ func main() {
 
 		case "mark_read":
 			_ = db.MarkChatRead(req.ChatID)
-			broadcastChats()
+			broadcastChatDelta(req.ChatID)
 
 		case "send_message":
 			var (
@@ -331,13 +420,13 @@ func main() {
 				_ = c.Send(ipc.Event{Type: "error", Error: err.Error()})
 				return
 			}
-			server.Broadcast(ipc.Event{
+			server.BroadcastToChat(msg.ChatID, ipc.Event{
 				Type:    "new_message",
 				Network: msg.Network,
 				ChatID:  msg.ChatID,
 				Message: msg,
 			})
-			broadcastChats()
+			broadcastChatDelta(msg.ChatID)
 
 		case "tg_configure":
 			if err := tgBridge.Configure(req.APIID, req.APIHash); err != nil {

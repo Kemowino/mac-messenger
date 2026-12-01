@@ -32,7 +32,7 @@ jobs:
           mkdir -p ../dist
           go get go.mau.fi/whatsmeow@latest github.com/gotd/td@latest modernc.org/sqlite@latest google.golang.org/protobuf@latest
           go mod tidy
-          go test ./...
+          go test -v ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 \
             go build -trimpath -ldflags="-s -w" -o ../dist/chatd ./cmd/chatd
           file ../dist/chatd
@@ -55,7 +55,8 @@ jobs:
           cp "app/.build/x86_64-apple-macosx/release/${APP_NAME}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
           cp "dist/chatd" "${APP_BUNDLE}/Contents/MacOS/chatd"
           cp "app/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
-          chmod +x "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}" "${APP_BUNDLE}/Contents/MacOS/chatd"
+          cp "scripts/measure-energy.sh" "${APP_BUNDLE}/Contents/Resources/measure-energy.sh"
+          chmod +x "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}" "${APP_BUNDLE}/Contents/MacOS/chatd" "${APP_BUNDLE}/Contents/Resources/measure-energy.sh"
 
           codesign --force --deep --sign - "$APP_BUNDLE"
           ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "dist/${APP_NAME}-x86_64.zip"

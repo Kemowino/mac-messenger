@@ -6,6 +6,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
     private var mainWindowController: MainWindowController?
     private var powerManager: PowerManager?
     private var notificationsAvailable = false
+    private var lastReportedVisible: Bool?
+    private var lastReportedChatID: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenus()
@@ -13,9 +15,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
 
         ipc.delegate = self
         let wc = MainWindowController(ipc: ipc)
+        wc.onVisibilityChanged = { [weak self] visible, activeChatID in
+            self?.reportUIState(visible: visible, activeChatID: activeChatID)
+        }
         mainWindowController = wc
         wc.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
+
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(appDidHide), name: NSApplication.didHideNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appDidUnhide), name: NSApplication.didUnhideNotification, object: nil)
 
         powerManager = PowerManager(
             onWillSleep: { [weak self] in
@@ -37,10 +46,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         if !flag {
             mainWindowController?.showWindow(nil)
             NSApp.activate(ignoringOtherApps: true)
-            ipc.send(IPCRequest(cmd: "list_chats", limit: 400))
-            ipc.send(IPCRequest(cmd: "list_contacts", limit: 1000))
+            reportUIState(visible: true, activeChatID: mainWindowController?.activeChatID, force: true)
         }
         return true
+    }
+
+    @objc private func appDidHide(_ note: Notification) {
+        reportUIState(visible: false, activeChatID: nil)
+    }
+
+    @objc private func appDidUnhide(_ note: Notification) {
+        let vis = mainWindowController?.isWindowActivelyVisible ?? false
+        reportUIState(visible: vis, activeChatID: vis ? mainWindowController?.activeChatID : nil)
+    }
+
+    private func reportUIState(visible: Bool, activeChatID: String?, force: Bool = false) {
+        if !force && lastReportedVisible == visible && lastReportedChatID == activeChatID {
+            return
+        }
+        lastReportedVisible = visible
+        lastReportedChatID = activeChatID
+        ipc.send(IPCRequest(cmd: "set_ui_state", uiVisible: visible, activeChatID: activeChatID))
     }
 
     private func setupNotifications() {
@@ -61,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         appMenu.addItem(withTitle: "Sync All (WhatsApp + Telegram)", action: #selector(syncAllNow), keyEquivalent: "s")
         appMenu.addItem(withTitle: "Force Reconnect", action: #selector(forceReconnect), keyEquivalent: "r")
         appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "Copy Energy Benchmark Command", action: #selector(copyBenchmarkCommand), keyEquivalent: "")
         appMenu.addItem(withTitle: "Enable 24/7 Background Daemon (LaunchAgent)", action: #selector(installLaunchAgent), keyEquivalent: "")
         appMenu.addItem(withTitle: "Remove Background Daemon", action: #selector(removeLaunchAgent), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
@@ -98,6 +125,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
 
     @objc private func syncAllNow() {
         ipc.send(IPCRequest(cmd: "sync_all"))
+    }
+
+    @objc private func copyBenchmarkCommand() {
+        let scriptPath = Bundle.main.resourceURL?.appendingPathComponent("measure-energy.sh").path
+            ?? "/Applications/MacMessenger.app/Contents/Resources/measure-energy.sh"
+        let cmd = "sudo \"\(scriptPath)\" 30 phase1"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        showAlert(
+            title: "Energy Benchmark Command Copied",
+            message: "Paste this in Terminal to measure CPU, Idle Wakeups (IDLEW), Pkg Idle Exits, GPU, and RAM for 30s:\n\n\(cmd)"
+        )
     }
 
     @objc private func installLaunchAgent() {
@@ -155,8 +194,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
 
     func ipcDidChangeConnection(connected: Bool) {
         if connected {
-            ipc.send(IPCRequest(cmd: "list_chats", limit: 400))
-            ipc.send(IPCRequest(cmd: "list_contacts", limit: 1000))
+            let vis = mainWindowController?.isWindowActivelyVisible ?? false
+            reportUIState(visible: vis, activeChatID: vis ? mainWindowController?.activeChatID : nil, force: true)
+            if vis {
+                ipc.send(IPCRequest(cmd: "list_chats", limit: 400))
+                ipc.send(IPCRequest(cmd: "list_contacts", limit: 1000))
+            }
         } else {
             mainWindowController?.updateStatus("reconnecting daemon")
         }
@@ -164,6 +207,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
 
     func ipcDidReceive(event: IPCEvent) {
         switch event.type {
+        case "notify":
+            // Ultra-lightweight wake path: post native banner without touching any AppKit views.
+            if let chatID = event.chatID, let body = event.body {
+                postNativeNotification(
+                    id: event.msgID ?? UUID().uuidString,
+                    network: event.network ?? "whatsapp",
+                    chatID: chatID,
+                    title: event.chatName ?? event.senderName ?? "New Message",
+                    body: body
+                )
+            }
         case "status":
             if let st = event.status {
                 mainWindowController?.updateStatus(st)
@@ -186,6 +240,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
             if let err = event.error {
                 mainWindowController?.showTelegramError(err)
             }
+        case "chat_updated":
+            if let chat = event.chat {
+                mainWindowController?.applyChatDelta(chat)
+            }
         case "chats":
             if let chats = event.chats {
                 mainWindowController?.updateChats(chats)
@@ -201,7 +259,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         case "new_message":
             if let msg = event.message {
                 mainWindowController?.appendMessage(msg)
-                maybePostNotification(msg: msg, chatName: event.chatName)
             }
         case "media_ready":
             if let chatID = event.chatID, let msgID = event.msgID, let path = event.mediaPath {
@@ -220,21 +277,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         }
     }
 
-    private func maybePostNotification(msg: ChatMessage, chatName: String?) {
-        guard notificationsAvailable, !msg.isFromMe else { return }
-        let isViewingSameChat = NSApp.isActive
-            && (mainWindowController?.window?.isVisible ?? false)
-            && mainWindowController?.activeChatID == msg.chatID
-        if isViewingSameChat { return }
-
+    private func postNativeNotification(id: String, network: String, chatID: String, title: String, body: String) {
+        guard notificationsAvailable else { return }
         let content = UNMutableNotificationContent()
-        content.title = chatName ?? msg.senderName
-        content.subtitle = msg.network == "telegram" ? "Telegram" : "WhatsApp"
-        content.body = msg.body
+        content.title = title
+        content.subtitle = network == "telegram" ? "Telegram" : "WhatsApp"
+        content.body = body
         content.sound = .default
-        content.userInfo = ["chat_id": msg.chatID]
+        content.userInfo = ["chat_id": chatID]
 
-        let req = UNNotificationRequest(identifier: "\(msg.network)-\(msg.id)", content: content, trigger: nil)
+        let req = UNNotificationRequest(identifier: "\(network)-\(id)", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 
@@ -254,6 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, IPCClientDelegate, UNU
         if let chatID = response.notification.request.content.userInfo["chat_id"] as? String {
             mainWindowController?.showWindow(nil)
             NSApp.activate(ignoringOtherApps: true)
+            reportUIState(visible: true, activeChatID: chatID, force: true)
             mainWindowController?.selectChat(id: chatID)
         }
         completionHandler()

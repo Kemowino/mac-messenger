@@ -35,13 +35,15 @@ type Callbacks struct {
 	OnStatus          func(status string)
 	OnQR              func(code string)
 	OnError           func(errMsg string)
-	OnNewMessage      func(msg storage.Message, chatTitle string)
+	OnNewMessage      func(msg storage.Message, chatTitle string, muted bool)
+	OnChatDelta       func(chatID string)
 	OnMessagesSynced  func(chatID string)
 	OnChatsUpdated    func()
 	OnContactsUpdated func()
 	OnMediaReady      func(chatID, msgID, mediaPath, mediaType string)
 	OnAvatarReady     func(chatID, avatarPath string)
 	HasActiveUI       func() bool
+	IsChatOpenInUI    func(chatID string) bool
 }
 
 type tgMediaMeta struct {
@@ -275,6 +277,10 @@ func (b *Bridge) runLoop(ctx context.Context, gen uint64, cfg Config) {
 		b.handleIncomingMessage(u.Message, e)
 		return nil
 	})
+	dispatcher.OnNotifySettings(func(uCtx context.Context, e tg.Entities, u *tg.UpdateNotifySettings) error {
+		b.handleNotifySettingsUpdate(u)
+		return nil
+	})
 
 	client := telegram.NewClient(cfg.APIID, cfg.APIHash, telegram.Options{
 		SessionStorage: &telegram.FileSessionStorage{Path: b.sessionPath},
@@ -477,6 +483,7 @@ func (b *Bridge) syncDialogsFolder(cli *telegram.Client, folderID int, archived 
 		if fID, ok := dlg.GetFolderID(); ok && fID == 1 {
 			isArch = true
 		}
+		isMuted, muteUntil := parseTGNotifySettings(dlg.NotifySettings)
 
 		var lastBody string
 		var lastTS int64
@@ -492,12 +499,15 @@ func (b *Bridge) syncDialogsFolder(cli *telegram.Client, folderID int, archived 
 			Title:         title,
 			IsGroup:       isGroup,
 			IsArchived:    isArch,
+			IsMuted:       isMuted,
+			MuteUntil:     muteUntil,
 			LastMessage:   lastBody,
 			LastTimestamp: lastTS,
 			UnreadCount:   dlg.UnreadCount,
 		})
 		_ = b.db.SetChatTitle(chatID, title)
 		_ = b.db.SetChatArchived(chatID, isArch)
+		_ = b.db.SetChatMute(chatID, isMuted, muteUntil)
 
 		// Store the top message itself so opening the chat shows content immediately.
 		if topMsg, ok := msgsByID[dlg.TopMessage]; ok && topMsg != nil {
@@ -648,16 +658,20 @@ func (b *Bridge) handleIncomingMessage(mc tg.MessageClass, entities tg.Entities)
 		return
 	}
 
-	go b.EnsureAvatar(chatID)
-	if stored.HasMediaProto {
-		go b.DownloadMediaByID(stored.ID)
+	muted := b.db.IsChatMuted(chatID)
+	chatOpen := b.cb.IsChatOpenInUI != nil && b.cb.IsChatOpenInUI(chatID)
+	if chatOpen {
+		go b.EnsureAvatar(chatID)
+		if stored.HasMediaProto {
+			go b.DownloadMediaByID(stored.ID)
+		}
 	}
 
 	if b.cb.OnNewMessage != nil {
-		b.cb.OnNewMessage(stored, title)
+		b.cb.OnNewMessage(stored, title, muted)
 	}
 
-	if !stored.IsFromMe && b.cb.HasActiveUI != nil && !b.cb.HasActiveUI() {
+	if !muted && !stored.IsFromMe && b.cb.HasActiveUI != nil && !b.cb.HasActiveUI() {
 		go postFallbackNotification(title, stored.SenderName, stored.Body, isGroup)
 	}
 }
@@ -774,6 +788,67 @@ func (b *Bridge) SendText(chatID, text string) (storage.Message, error) {
 	}
 	_, _ = b.db.InsertMessage(msg, nil, false)
 	return msg, nil
+}
+
+func (b *Bridge) handleNotifySettingsUpdate(u *tg.UpdateNotifySettings) {
+	if u == nil {
+		return
+	}
+	np, ok := u.Peer.(*tg.NotifyPeer)
+	if !ok || np == nil {
+		return
+	}
+	chatID, _, _ := resolvePeerMeta(np.Peer, nil, nil, nil)
+	if chatID == "" {
+		return
+	}
+	muted, muteUntil := parseTGNotifySettings(u.NotifySettings)
+	_ = b.db.SetChatMute(chatID, muted, muteUntil)
+	if b.cb.OnChatDelta != nil {
+		b.cb.OnChatDelta(chatID)
+	}
+}
+
+func parseTGNotifySettings(ns tg.PeerNotifySettings) (bool, int64) {
+	if silent, ok := ns.GetSilent(); ok && silent {
+		return true, -1
+	}
+	if until, ok := ns.GetMuteUntil(); ok && until > 0 {
+		now := time.Now().Unix()
+		if int64(until) > now {
+			return true, int64(until)
+		}
+	}
+	return false, 0
+}
+
+func (b *Bridge) SetMuted(chatID string, muted bool) {
+	muteUntil := int64(0)
+	if muted {
+		muteUntil = 2147483647
+	}
+	_ = b.db.SetChatMute(chatID, muted, muteUntil)
+
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil {
+		return
+	}
+	peer, err := b.inputPeerForChat(chatID)
+	if err != nil {
+		return
+	}
+	var settings tg.InputPeerNotifySettings
+	settings.SetSilent(muted)
+	settings.SetMuteUntil(int(muteUntil))
+
+	ctx, cancel := context.WithTimeout(b.parentCtx, 10*time.Second)
+	defer cancel()
+	_, _ = cli.API().AccountUpdateNotifySettings(ctx, &tg.AccountUpdateNotifySettingsRequest{
+		Peer:     &tg.InputNotifyPeer{Peer: peer},
+		Settings: settings,
+	})
 }
 
 func (b *Bridge) SetArchived(chatID string, archived bool) {

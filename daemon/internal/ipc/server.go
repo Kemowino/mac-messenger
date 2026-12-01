@@ -10,16 +10,19 @@ import (
 )
 
 type Request struct {
-	Cmd      string `json:"cmd"`
-	Network  string `json:"network,omitempty"`
-	ChatID   string `json:"chat_id,omitempty"`
-	MsgID    string `json:"msg_id,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Limit    int    `json:"limit,omitempty"`
-	Archived bool   `json:"archived,omitempty"`
-	APIID    int    `json:"api_id,omitempty"`
-	APIHash  string `json:"api_hash,omitempty"`
-	Password string `json:"password,omitempty"`
+	Cmd          string `json:"cmd"`
+	Network      string `json:"network,omitempty"`
+	ChatID       string `json:"chat_id,omitempty"`
+	MsgID        string `json:"msg_id,omitempty"`
+	Text         string `json:"text,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
+	Archived     bool   `json:"archived,omitempty"`
+	Muted        bool   `json:"muted,omitempty"`
+	UIVisible    *bool  `json:"ui_visible,omitempty"`
+	ActiveChatID string `json:"active_chat_id,omitempty"`
+	APIID        int    `json:"api_id,omitempty"`
+	APIHash      string `json:"api_hash,omitempty"`
+	Password     string `json:"password,omitempty"`
 }
 
 type Event struct {
@@ -30,12 +33,15 @@ type Event struct {
 	Error      string `json:"error,omitempty"`
 	ChatID     string `json:"chat_id,omitempty"`
 	ChatName   string `json:"chat_name,omitempty"`
+	SenderName string `json:"sender_name,omitempty"`
+	Body       string `json:"body,omitempty"`
 	MsgID      string `json:"msg_id,omitempty"`
 	MediaPath  string `json:"media_path,omitempty"`
 	MediaType  string `json:"media_type,omitempty"`
 	AvatarPath string `json:"avatar_path,omitempty"`
 	APIID      int    `json:"api_id,omitempty"`
 	APIHash    string `json:"api_hash,omitempty"`
+	Chat       any    `json:"chat,omitempty"`
 	Chats      any    `json:"chats,omitempty"`
 	Contacts   any    `json:"contacts,omitempty"`
 	Messages   any    `json:"messages,omitempty"`
@@ -45,8 +51,35 @@ type Event struct {
 type Handler func(conn *ClientConn, req Request)
 
 type ClientConn struct {
-	conn net.Conn
-	mu   sync.Mutex
+	conn         net.Conn
+	mu           sync.Mutex
+	uiVisible    bool
+	activeChatID string
+}
+
+func (c *ClientConn) SetUIState(visible bool, activeChatID string) {
+	c.mu.Lock()
+	c.uiVisible = visible
+	if !visible {
+		c.activeChatID = ""
+	} else {
+		c.activeChatID = activeChatID
+	}
+	c.mu.Unlock()
+}
+
+func (c *ClientConn) IsUIVisible() bool {
+	c.mu.Lock()
+	v := c.uiVisible
+	c.mu.Unlock()
+	return v
+}
+
+func (c *ClientConn) IsViewingChat(chatID string) bool {
+	c.mu.Lock()
+	v := c.uiVisible && c.activeChatID == chatID
+	c.mu.Unlock()
+	return v
 }
 
 func (c *ClientConn) Send(evt Event) error {
@@ -93,7 +126,7 @@ func (s *Server) Serve() {
 		if err != nil {
 			return
 		}
-		client := &ClientConn{conn: conn}
+		client := &ClientConn{conn: conn, uiVisible: true}
 		s.mu.Lock()
 		s.clients[client] = struct{}{}
 		s.mu.Unlock()
@@ -131,19 +164,45 @@ func (s *Server) readLoop(client *ClientConn) {
 	}
 }
 
+// Broadcast sends an event to ALL connected clients (reserved for urgent wake events like notify or QR).
 func (s *Server) Broadcast(evt Event) {
+	s.broadcastFiltered(evt, nil)
+}
+
+// BroadcastToVisible sends UI-rendering events ONLY to clients whose window is currently visible,
+// allowing hidden macOS AppKit clients to stay deeply frozen in App Nap with 0 wakeups.
+func (s *Server) BroadcastToVisible(evt Event) {
+	s.broadcastFiltered(evt, func(c *ClientConn) bool {
+		return c.IsUIVisible()
+	})
+}
+
+// BroadcastToChat sends message/media updates ONLY to visible clients currently viewing chatID.
+func (s *Server) BroadcastToChat(chatID string, evt Event) {
+	s.broadcastFiltered(evt, func(c *ClientConn) bool {
+		return c.IsViewingChat(chatID)
+	})
+}
+
+func (s *Server) broadcastFiltered(evt Event, filter func(*ClientConn) bool) {
+	s.mu.RLock()
+	targets := make([]*ClientConn, 0, len(s.clients))
+	for c := range s.clients {
+		if filter == nil || filter(c) {
+			targets = append(targets, c)
+		}
+	}
+	s.mu.RUnlock()
+
+	if len(targets) == 0 {
+		return
+	}
+
 	data, err := json.Marshal(evt)
 	if err != nil {
 		return
 	}
 	data = append(data, '\n')
-
-	s.mu.RLock()
-	targets := make([]*ClientConn, 0, len(s.clients))
-	for c := range s.clients {
-		targets = append(targets, c)
-	}
-	s.mu.RUnlock()
 
 	for _, c := range targets {
 		c.mu.Lock()
@@ -159,6 +218,29 @@ func (s *Server) ClientCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.clients)
+}
+
+func (s *Server) VisibleClientCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for c := range s.clients {
+		if c.IsUIVisible() {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Server) IsChatOpenInVisibleUI(chatID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for c := range s.clients {
+		if c.IsViewingChat(chatID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) Close() {

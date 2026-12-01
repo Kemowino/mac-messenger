@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -15,6 +16,8 @@ type Chat struct {
 	Title         string `json:"title"`
 	IsGroup       bool   `json:"is_group"`
 	IsArchived    bool   `json:"is_archived"`
+	IsMuted       bool   `json:"is_muted"`
+	MuteUntil     int64  `json:"mute_until,omitempty"`
 	AvatarPath    string `json:"avatar_path,omitempty"`
 	LastMessage   string `json:"last_message"`
 	LastTimestamp int64  `json:"last_timestamp"`
@@ -94,6 +97,8 @@ func Open(path string) (*Store, error) {
 		title TEXT NOT NULL,
 		is_group INTEGER NOT NULL DEFAULT 0,
 		is_archived INTEGER NOT NULL DEFAULT 0,
+		is_muted INTEGER NOT NULL DEFAULT 0,
+		mute_until INTEGER NOT NULL DEFAULT 0,
 		avatar_path TEXT NOT NULL DEFAULT '',
 		last_message TEXT NOT NULL DEFAULT '',
 		last_timestamp INTEGER NOT NULL DEFAULT 0,
@@ -144,6 +149,8 @@ func Open(path string) (*Store, error) {
 func (s *Store) migrateExistingTables() {
 	alterStmts := []string{
 		`ALTER TABLE chats ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE chats ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE chats ADD COLUMN mute_until INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE chats ADD COLUMN avatar_path TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE messages ADD COLUMN media_type TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE messages ADD COLUMN media_mime TEXT NOT NULL DEFAULT ''`,
@@ -164,6 +171,17 @@ func (s *Store) Close() error {
 		return s.db.Close()
 	}
 	return nil
+}
+
+func computeMutedFlag(isMuted int, muteUntil int64, now int64) bool {
+	if isMuted == 0 {
+		return false
+	}
+	// muteUntil <= 0 means muted indefinitely (WhatsApp -1 or 0 while muted=true).
+	if muteUntil <= 0 {
+		return true
+	}
+	return muteUntil > now
 }
 
 func (s *Store) UpsertTGPeer(p TGPeer) error {
@@ -263,9 +281,13 @@ func (s *Store) UpsertChat(c Chat) error {
 	if c.IsArchived {
 		isArchived = 1
 	}
+	isMuted := 0
+	if c.IsMuted {
+		isMuted = 1
+	}
 	_, err := s.db.Exec(`
-		INSERT INTO chats (id, network, title, is_group, is_archived, avatar_path, last_message, last_timestamp, unread_count)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO chats (id, network, title, is_group, is_archived, is_muted, mute_until, avatar_path, last_message, last_timestamp, unread_count)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title = CASE
 				WHEN excluded.title != '' AND excluded.title != chats.id AND (chats.title = '' OR chats.title = chats.id OR chats.title LIKE '+%' OR chats.title LIKE '%@%' OR chats.title LIKE 'tg:%')
@@ -274,10 +296,12 @@ func (s *Store) UpsertChat(c Chat) error {
 			END,
 			is_group = CASE WHEN excluded.is_group = 1 THEN 1 ELSE chats.is_group END,
 			is_archived = CASE WHEN excluded.is_archived = 1 THEN 1 ELSE chats.is_archived END,
+			is_muted = CASE WHEN excluded.is_muted = 1 THEN 1 ELSE chats.is_muted END,
+			mute_until = CASE WHEN excluded.is_muted = 1 THEN excluded.mute_until ELSE chats.mute_until END,
 			last_message = CASE WHEN excluded.last_message != '' AND excluded.last_timestamp >= chats.last_timestamp THEN excluded.last_message ELSE chats.last_message END,
 			last_timestamp = CASE WHEN excluded.last_timestamp > chats.last_timestamp THEN excluded.last_timestamp ELSE chats.last_timestamp END,
 			unread_count = CASE WHEN excluded.unread_count > chats.unread_count THEN excluded.unread_count ELSE chats.unread_count END
-	`, c.ID, c.Network, c.Title, isGroup, isArchived, c.AvatarPath, c.LastMessage, c.LastTimestamp, c.UnreadCount)
+	`, c.ID, c.Network, c.Title, isGroup, isArchived, isMuted, c.MuteUntil, c.AvatarPath, c.LastMessage, c.LastTimestamp, c.UnreadCount)
 	return err
 }
 
@@ -301,6 +325,60 @@ func (s *Store) SetChatArchived(chatID string, archived bool) error {
 	}
 	_, err := s.db.Exec(`UPDATE chats SET is_archived = ? WHERE id = ?`, val, chatID)
 	return err
+}
+
+func (s *Store) SetChatMute(chatID string, muted bool, muteUntil int64) error {
+	if strings.TrimSpace(chatID) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	val := 0
+	if muted {
+		val = 1
+	} else {
+		muteUntil = 0
+	}
+	_, err := s.db.Exec(`UPDATE chats SET is_muted = ?, mute_until = ? WHERE id = ?`, val, muteUntil, chatID)
+	return err
+}
+
+func (s *Store) IsChatMuted(chatID string) bool {
+	if strings.TrimSpace(chatID) == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var isMuted int
+	var muteUntil int64
+	err := s.db.QueryRow(`SELECT is_muted, mute_until FROM chats WHERE id = ?`, chatID).Scan(&isMuted, &muteUntil)
+	if err != nil {
+		return false
+	}
+	return computeMutedFlag(isMuted, muteUntil, time.Now().Unix())
+}
+
+// GetChat returns a single normalized Chat row for delta-only IPC updates (O(1) PK lookup).
+func (s *Store) GetChat(chatID string) (*Chat, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var c Chat
+	var isGroup, isArchived, isMuted int
+	err := s.db.QueryRow(`
+		SELECT id, network, title, is_group, is_archived, is_muted, mute_until, avatar_path, last_message, last_timestamp, unread_count
+		FROM chats
+		WHERE id = ?
+	`, chatID).Scan(
+		&c.ID, &c.Network, &c.Title, &isGroup, &isArchived, &isMuted, &c.MuteUntil,
+		&c.AvatarPath, &c.LastMessage, &c.LastTimestamp, &c.UnreadCount,
+	)
+	if err != nil {
+		return nil, err
+	}
+	c.IsGroup = isGroup != 0
+	c.IsArchived = isArchived != 0
+	c.IsMuted = computeMutedFlag(isMuted, c.MuteUntil, time.Now().Unix())
+	return &c, nil
 }
 
 func (s *Store) SetAvatarPath(jid, avatarPath string) error {
@@ -370,8 +448,8 @@ func (s *Store) InsertMessage(m Message, mediaProto []byte, incrementUnread bool
 		fallbackTitle = m.ChatID
 	}
 	if _, err := tx.Exec(`
-		INSERT OR IGNORE INTO chats (id, network, title, is_group, is_archived, avatar_path, last_message, last_timestamp, unread_count)
-		VALUES (?, ?, ?, 0, 0, '', '', 0, 0)
+		INSERT OR IGNORE INTO chats (id, network, title, is_group, is_archived, is_muted, mute_until, avatar_path, last_message, last_timestamp, unread_count)
+		VALUES (?, ?, ?, 0, 0, 0, 0, '', '', 0, 0)
 	`, m.ChatID, m.Network, fallbackTitle); err != nil {
 		return false, err
 	}
@@ -500,7 +578,7 @@ func (s *Store) ListChats(limit int) ([]Chat, error) {
 		limit = 400
 	}
 	rows, err := s.db.Query(`
-		SELECT id, network, title, is_group, is_archived, avatar_path, last_message, last_timestamp, unread_count
+		SELECT id, network, title, is_group, is_archived, is_muted, mute_until, avatar_path, last_message, last_timestamp, unread_count
 		FROM chats
 		WHERE last_timestamp > 0 OR last_message != '' OR is_archived = 1
 		ORDER BY last_timestamp DESC
@@ -511,15 +589,20 @@ func (s *Store) ListChats(limit int) ([]Chat, error) {
 	}
 	defer rows.Close()
 
+	now := time.Now().Unix()
 	chats := make([]Chat, 0, 128)
 	for rows.Next() {
 		var c Chat
-		var isGroup, isArchived int
-		if err := rows.Scan(&c.ID, &c.Network, &c.Title, &isGroup, &isArchived, &c.AvatarPath, &c.LastMessage, &c.LastTimestamp, &c.UnreadCount); err != nil {
+		var isGroup, isArchived, isMuted int
+		if err := rows.Scan(
+			&c.ID, &c.Network, &c.Title, &isGroup, &isArchived, &isMuted, &c.MuteUntil,
+			&c.AvatarPath, &c.LastMessage, &c.LastTimestamp, &c.UnreadCount,
+		); err != nil {
 			return nil, err
 		}
 		c.IsGroup = isGroup != 0
 		c.IsArchived = isArchived != 0
+		c.IsMuted = computeMutedFlag(isMuted, c.MuteUntil, now)
 		chats = append(chats, c)
 	}
 	return chats, rows.Err()

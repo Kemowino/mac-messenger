@@ -6,15 +6,23 @@ struct Chat: Codable, Equatable {
     var title: String
     let isGroup: Bool
     var isArchived: Bool
+    var isMuted: Bool?
+    var muteUntil: Int64?
     var avatarPath: String?
     let lastMessage: String
     let lastTimestamp: Int64
     let unreadCount: Int
 
+    var muted: Bool {
+        isMuted ?? false
+    }
+
     enum CodingKeys: String, CodingKey {
         case id, network, title
         case isGroup = "is_group"
         case isArchived = "is_archived"
+        case isMuted = "is_muted"
+        case muteUntil = "mute_until"
         case avatarPath = "avatar_path"
         case lastMessage = "last_message"
         case lastTimestamp = "last_timestamp"
@@ -79,14 +87,19 @@ struct IPCRequest: Codable {
     let text: String?
     let limit: Int?
     let archived: Bool?
+    let muted: Bool?
+    let uiVisible: Bool?
+    let activeChatID: String?
     let apiID: Int?
     let apiHash: String?
     let password: String?
 
     enum CodingKeys: String, CodingKey {
-        case cmd, network, text, limit, archived, password
+        case cmd, network, text, limit, archived, muted, password
         case chatID = "chat_id"
         case msgID = "msg_id"
+        case uiVisible = "ui_visible"
+        case activeChatID = "active_chat_id"
         case apiID = "api_id"
         case apiHash = "api_hash"
     }
@@ -99,6 +112,9 @@ struct IPCRequest: Codable {
         text: String? = nil,
         limit: Int? = nil,
         archived: Bool? = nil,
+        muted: Bool? = nil,
+        uiVisible: Bool? = nil,
+        activeChatID: String? = nil,
         apiID: Int? = nil,
         apiHash: String? = nil,
         password: String? = nil
@@ -110,6 +126,9 @@ struct IPCRequest: Codable {
         self.text = text
         self.limit = limit
         self.archived = archived
+        self.muted = muted
+        self.uiVisible = uiVisible
+        self.activeChatID = activeChatID
         self.apiID = apiID
         self.apiHash = apiHash
         self.password = password
@@ -124,21 +143,25 @@ struct IPCEvent: Codable {
     let error: String?
     let chatID: String?
     let chatName: String?
+    let senderName: String?
+    let body: String?
     let msgID: String?
     let mediaPath: String?
     let mediaType: String?
     let avatarPath: String?
     let apiID: Int?
     let apiHash: String?
+    let chat: Chat?
     let chats: [Chat]?
     let contacts: [ContactItem]?
     let messages: [ChatMessage]?
     let message: ChatMessage?
 
     enum CodingKeys: String, CodingKey {
-        case type, network, status, code, error, chats, contacts, messages, message
+        case type, network, status, code, error, body, chat, chats, contacts, messages, message
         case chatID = "chat_id"
         case chatName = "chat_name"
+        case senderName = "sender_name"
         case msgID = "msg_id"
         case mediaPath = "media_path"
         case mediaType = "media_type"

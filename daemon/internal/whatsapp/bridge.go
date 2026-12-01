@@ -33,12 +33,14 @@ import (
 type Callbacks struct {
 	OnStatus          func(status string)
 	OnQR              func(code string)
-	OnNewMessage      func(msg storage.Message, chatTitle string)
+	OnNewMessage      func(msg storage.Message, chatTitle string, muted bool)
+	OnChatDelta       func(chatID string)
 	OnChatsUpdated    func()
 	OnContactsUpdated func()
 	OnMediaReady      func(chatID, msgID, mediaPath, mediaType string)
 	OnAvatarReady     func(jid, avatarPath string)
 	HasActiveUI       func() bool
+	IsChatOpenInUI    func(chatID string) bool
 }
 
 type Bridge struct {
@@ -625,6 +627,9 @@ func (b *Bridge) handleEvent(raw any) {
 	case *events.Archive:
 		b.handleArchiveEvent(e)
 
+	case *events.Mute:
+		b.handleMuteEvent(e)
+
 	case *events.AppStateSyncComplete:
 		if e.Name == appstate.WAPatchCriticalUnblockLow || e.Name == appstate.WAPatchRegular || e.Name == appstate.WAPatchRegularLow || e.Name == appstate.WAPatchRegularHigh {
 			go func() {
@@ -693,8 +698,8 @@ func (b *Bridge) handlePushNameEvent(evt *events.PushName) {
 	if resolved != "" {
 		_ = b.db.SetChatTitle(canonJID.String(), resolved)
 	}
-	if b.cb.OnChatsUpdated != nil {
-		b.cb.OnChatsUpdated()
+	if b.cb.OnChatDelta != nil {
+		b.cb.OnChatDelta(canonJID.String())
 	}
 }
 
@@ -717,8 +722,26 @@ func (b *Bridge) handleArchiveEvent(evt *events.Archive) {
 	_ = b.db.SetChatArchived(canonJID.String(), archived)
 	_ = b.db.SetChatArchived(evt.JID.String(), archived)
 
-	if b.cb.OnChatsUpdated != nil {
-		b.cb.OnChatsUpdated()
+	if b.cb.OnChatDelta != nil {
+		b.cb.OnChatDelta(canonJID.String())
+	}
+}
+
+func (b *Bridge) handleMuteEvent(evt *events.Mute) {
+	if evt == nil || evt.Action == nil {
+		return
+	}
+	muted := evt.Action.GetMuted()
+	muteEnd := evt.Action.GetMuteEndTimestamp()
+	if muteEnd > 1_000_000_000_000 {
+		// WhatsApp sometimes stores muteEndTimestamp in milliseconds.
+		muteEnd /= 1000
+	}
+	canonJID := b.canonicalJID(evt.JID)
+	_ = b.db.SetChatMute(canonJID.String(), muted, muteEnd)
+	_ = b.db.SetChatMute(evt.JID.String(), muted, muteEnd)
+	if b.cb.OnChatDelta != nil {
+		b.cb.OnChatDelta(canonJID.String())
 	}
 }
 
@@ -789,26 +812,31 @@ func (b *Bridge) handleMessage(evt *events.Message) {
 		return
 	}
 
-	go b.EnsureAvatar(chatID)
+	muted := b.db.IsChatMuted(chatID)
 
-	// Automatically download incoming media (stickers, voice notes, photos, videos)
-	if len(protoBytes) > 0 {
-		go b.downloadMediaItem(storage.PendingMedia{
-			ID:        msg.ID,
-			ChatID:    msg.ChatID,
-			Network:   "whatsapp",
-			MediaType: msg.MediaType,
-			MediaMime: msg.MediaMime,
-			Filename:  msg.MediaFilename,
-			Proto:     protoBytes,
-		})
+	// Only fetch avatar / media eagerly if the chat is currently open in a visible window.
+	// Muted or closed chats keep SSD & network quiet until the user actually clicks them!
+	chatOpen := b.cb.IsChatOpenInUI != nil && b.cb.IsChatOpenInUI(chatID)
+	if chatOpen {
+		go b.EnsureAvatar(chatID)
+		if len(protoBytes) > 0 {
+			go b.downloadMediaItem(storage.PendingMedia{
+				ID:        msg.ID,
+				ChatID:    msg.ChatID,
+				Network:   "whatsapp",
+				MediaType: msg.MediaType,
+				MediaMime: msg.MediaMime,
+				Filename:  msg.MediaFilename,
+				Proto:     protoBytes,
+			})
+		}
 	}
 
 	if b.cb.OnNewMessage != nil {
-		b.cb.OnNewMessage(msg, title)
+		b.cb.OnNewMessage(msg, title, muted)
 	}
 
-	if !msg.IsFromMe && b.cb.HasActiveUI != nil && !b.cb.HasActiveUI() {
+	if !muted && !msg.IsFromMe && b.cb.HasActiveUI != nil && !b.cb.HasActiveUI() {
 		go postFallbackNotification(title, senderName, msg.Body, evt.Info.IsGroup)
 	}
 }
@@ -861,6 +889,11 @@ func (b *Bridge) handleHistorySync(evt *events.HistorySync) {
 		}
 		isGroup := chatJID.Server == types.GroupServer
 		isArchived := conv.GetArchived()
+		muteEnd := int64(conv.GetMuteEndTime())
+		if muteEnd > 1_000_000_000_000 {
+			muteEnd /= 1000
+		}
+		isMuted := muteEnd < 0 || muteEnd > time.Now().Unix()
 		convTS := int64(conv.GetConversationTimestamp())
 
 		_ = b.db.UpsertChat(storage.Chat{
@@ -869,9 +902,14 @@ func (b *Bridge) handleHistorySync(evt *events.HistorySync) {
 			Title:         title,
 			IsGroup:       isGroup,
 			IsArchived:    isArchived,
+			IsMuted:       isMuted,
+			MuteUntil:     muteEnd,
 			LastTimestamp: convTS,
 			UnreadCount:   int(conv.GetUnreadCount()),
 		})
+		if isMuted {
+			_ = b.db.SetChatMute(chatID, true, muteEnd)
+		}
 		if isArchived {
 			_ = b.db.SetChatArchived(chatID, true)
 		}
