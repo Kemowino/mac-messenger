@@ -15,6 +15,7 @@ jobs:
     env:
       APP_NAME: MacMessenger
       MACOSX_DEPLOYMENT_TARGET: "13.0"
+      GOTOOLCHAIN: auto
 
     steps:
       - name: Checkout repository
@@ -23,16 +24,18 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
-          cache: true
-          cache-dependency-path: daemon/go.sum
+          go-version: "stable"
+          cache: false
 
-      - name: Build Go daemon (native x86_64, zero-cgo)
+      - name: Resolve Go dependencies & build daemon (native x86_64, zero-cgo)
         working-directory: daemon
         run: |
           mkdir -p ../dist
+          go get go.mau.fi/whatsmeow@latest modernc.org/sqlite@latest google.golang.org/protobuf@latest
+          go mod tidy
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 \
             go build -trimpath -ldflags="-s -w" -o ../dist/chatd ./cmd/chatd
+          file ../dist/chatd
           file ../dist/chatd | grep -q "x86_64"
 
       - name: Build Swift AppKit UI (native x86_64)
@@ -40,6 +43,7 @@ jobs:
         run: |
           swift build -c release --arch x86_64
           BIN_PATH=".build/x86_64-apple-macosx/release/${APP_NAME}"
+          file "$BIN_PATH"
           file "$BIN_PATH" | grep -q "x86_64"
 
       - name: Assemble & sign .app bundle
