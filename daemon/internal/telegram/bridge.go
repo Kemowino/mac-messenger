@@ -841,7 +841,7 @@ func extractTGReactions(mr *tg.MessageReactions) map[string]string {
 		if re, ok := rc.Reaction.(*tg.ReactionEmoji); ok && re != nil && re.Emoticon != "" {
 			for i := 0; i < rc.Count && i < 12; i++ {
 				key := fmt.Sprintf("r%d", idx)
-				if i == 0 && rc.ChosenOrder > 0 {
+				if _, chosen := rc.GetChosenOrder(); i == 0 && chosen {
 					key = "me"
 				}
 				out[key] = re.Emoticon

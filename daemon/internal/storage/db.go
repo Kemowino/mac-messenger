@@ -1008,7 +1008,7 @@ func buildFTS5Query(raw string) string {
 	}
 	parts := make([]string, 0, len(fields))
 	for _, f := range fields {
-		clean := strings.ReplaceAll(f, """, "")
+		clean := strings.ReplaceAll(f, `"`, "")
 		clean = strings.TrimSpace(clean)
 		if clean == "" {
 			continue
